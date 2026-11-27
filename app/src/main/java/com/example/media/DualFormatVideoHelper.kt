@@ -182,13 +182,9 @@ object DualFormatVideoHelper {
             outputFile.delete()
         }
 
-        // Motorola VideoHelper hardware bitrates:
+        // Hardware encoder bitrates:
         val maxDim = maxOf(targetWidth, targetHeight)
-        val targetBitrate = when {
-            maxDim >= 3000 -> 50_000_000 // 0x2faf080 = 50 Mbps for 4K UHD Motorola Master
-            maxDim >= 1800 -> 20_000_000 // 0x1312d00 = 20 Mbps for 1080p FHD Motorola Crisp
-            else -> 14_000_000           // 0xd59f80  = 14 Mbps for 720p HD Motorola
-        }
+        val targetBitrate = com.example.camera.VideoBitrateConfig.getTargetBitrateForDimension(maxDim)
 
         try {
             val success = suspendCancellableCoroutine<Boolean> { continuation ->
@@ -203,7 +199,6 @@ object DualFormatVideoHelper {
                         val encoderSettings = VideoEncoderSettings.Builder()
                             .setBitrate(targetBitrate)
                             .setBitrateMode(android.media.MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
-                            .experimentalSetEnableHighQualityTargeting(true)
                             .build()
 
                         val encoderFactory = DefaultEncoderFactory.Builder(context)

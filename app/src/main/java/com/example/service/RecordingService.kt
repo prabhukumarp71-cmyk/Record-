@@ -168,11 +168,11 @@ class RecordingService : LifecycleService() {
                     androidx.camera.core.CameraSelector.LENS_FACING_BACK
                 }
 
-                if (RecordingManager.isCameraReady) {
-                    Log.d(TAG, "Camera already initialized, starting background recording immediately")
+                if (RecordingManager.isCameraReadyFor(quality, lensFacing)) {
+                    Log.d(TAG, "Camera already initialized for $qualityStr, starting background recording immediately")
                     RecordingManager.startRecording(this@RecordingService, audioEnabled)
                 } else {
-                    Log.d(TAG, "Camera not bound yet, binding with CameraLifecycleOwner...")
+                    Log.d(TAG, "Binding camera for quality=$qualityStr, lens=$lensFacingStr with CameraLifecycleOwner...")
                     RecordingManager.bindCamera(
                         context = this@RecordingService,
                         lifecycleOwner = RecordingManager.cameraLifecycleOwner,

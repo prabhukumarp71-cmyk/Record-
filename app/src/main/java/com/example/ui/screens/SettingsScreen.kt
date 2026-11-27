@@ -109,7 +109,7 @@ fun SettingsScreen(
         ResolutionOption(
             key = "ULTRA",
             title = "4K UHD (3840×2160)",
-            subtitle = "Master Quality • 50 Mbps Moto Tuned • Maximum Detail"
+            subtitle = "Master Quality • 55 Mbps High Bitrate • Maximum Detail"
         ),
         ResolutionOption(
             key = "MEDIUM",

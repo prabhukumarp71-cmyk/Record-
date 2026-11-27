@@ -1,5 +1,6 @@
 package com.example
 
+import com.example.camera.VideoBitrateConfig
 import com.example.media.DualFormatVideoHelper
 import org.junit.Assert.assertEquals
 import org.junit.Test
@@ -14,18 +15,14 @@ class RecordingQualityTest {
     }
 
     @Test
-    fun testMotorolaBitrates() {
-        // Motorola VideoHelper hardware bitrates:
-        // 4K UHD 60 FPS: 63 Mbps, 30 FPS: 50 Mbps
-        // 1080p FHD 60 FPS: 32 Mbps, 30 FPS: 20 Mbps
-        val uhd30Bitrate = 50_000_000
-        val uhd60Bitrate = 63_000_000
-        val fhd30Bitrate = 20_000_000
-        val fhd60Bitrate = 32_000_000
-
-        assertEquals(50000000, uhd30Bitrate)
-        assertEquals(63000000, uhd60Bitrate)
-        assertEquals(20000000, fhd30Bitrate)
-        assertEquals(32000000, fhd60Bitrate)
+    fun testVideoBitrates() {
+        assertEquals(55_000_000, VideoBitrateConfig.BITRATE_UHD_4K)
+        assertEquals(55_000_000, VideoBitrateConfig.getTargetBitrateForQualityKey("ULTRA"))
+        assertEquals(55_000_000, VideoBitrateConfig.getTargetBitrateForQualityKey("4K"))
+        assertEquals(20_000_000, VideoBitrateConfig.getTargetBitrateForQualityKey("HIGH"))
+        assertEquals(12_000_000, VideoBitrateConfig.getTargetBitrateForQualityKey("MEDIUM"))
+        assertEquals(8_000_000, VideoBitrateConfig.getTargetBitrateForQualityKey("LOW"))
+        assertEquals(55_000_000, VideoBitrateConfig.getTargetBitrateForDimension(3840))
+        assertEquals(20_000_000, VideoBitrateConfig.getTargetBitrateForDimension(1920))
     }
 }

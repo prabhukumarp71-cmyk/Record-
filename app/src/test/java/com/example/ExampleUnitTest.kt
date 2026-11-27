@@ -38,9 +38,12 @@ class ExampleUnitTest {
   fun testFarFocusPresets() {
     val presets = com.example.camera.FarFocusPreset.values()
     assertTrue(presets.isNotEmpty())
-    val near15 = presets.first { it == com.example.camera.FarFocusPreset.NEAR_15CM }
-    assertEquals(0.15f, near15.distanceMeters ?: 0f, 0.001f)
-    val auto = presets.first { it == com.example.camera.FarFocusPreset.AUTO_FAR }
-    assertNull(auto.distanceMeters)
+    assertEquals(com.example.camera.FarFocusPreset.INFINITY, presets.first())
+    assertEquals(0.0f, com.example.camera.FarFocusPreset.INFINITY.focusDiopters, 0.0001f)
+    // All presets must focus strictly beyond 15cm (1 / 0.15m = 6.67 diopters); max allowed here is 2.0 diopters (50cm)
+    presets.forEach { preset ->
+      assertTrue("Preset ${preset.name} diopters must be >= 0.0f", preset.focusDiopters >= 0.0f)
+      assertTrue("Preset ${preset.name} must focus beyond 15cm", preset.focusDiopters <= 2.0f)
+    }
   }
 }

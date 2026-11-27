@@ -40,11 +40,11 @@ class HumanAutofocusTracker {
     private val _afMode = MutableStateFlow(AutoFocusMode.HUMAN_PRIORITY)
     val afMode: StateFlow<AutoFocusMode> = _afMode
 
-    private val _isHumanAfEnabled = MutableStateFlow(true)
+    private val _isHumanAfEnabled = MutableStateFlow(false)
     val humanAfEnabled: StateFlow<Boolean> = _isHumanAfEnabled
     val isHumanAfEnabled: StateFlow<Boolean> = _isHumanAfEnabled
 
-    private val _isFarFocusOnly = MutableStateFlow(false)
+    private val _isFarFocusOnly = MutableStateFlow(true)
     val isFarFocusOnly: StateFlow<Boolean> = _isFarFocusOnly
 
     private val _allDetectedPersons = MutableStateFlow<List<TrackedPerson>>(emptyList())
@@ -197,6 +197,7 @@ class HumanAutofocusTracker {
     }
 
     private fun triggerAf(x: Float, y: Float, force: Boolean) {
+        if (_isFarFocusOnly.value) return
         val cam = activeCamera ?: return
         try {
             val factory = SurfaceOrientedMeteringPointFactory(1f, 1f)
