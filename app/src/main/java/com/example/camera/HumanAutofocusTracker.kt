@@ -40,11 +40,11 @@ class HumanAutofocusTracker {
     private val _afMode = MutableStateFlow(AutoFocusMode.HUMAN_PRIORITY)
     val afMode: StateFlow<AutoFocusMode> = _afMode
 
-    private val _isHumanAfEnabled = MutableStateFlow(false)
+    private val _isHumanAfEnabled = MutableStateFlow(true)
     val humanAfEnabled: StateFlow<Boolean> = _isHumanAfEnabled
     val isHumanAfEnabled: StateFlow<Boolean> = _isHumanAfEnabled
 
-    private val _isFarFocusOnly = MutableStateFlow(true)
+    private val _isFarFocusOnly = MutableStateFlow(false)
     val isFarFocusOnly: StateFlow<Boolean> = _isFarFocusOnly
 
     private val _allDetectedPersons = MutableStateFlow<List<TrackedPerson>>(emptyList())

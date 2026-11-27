@@ -82,12 +82,19 @@ fun DualFrameViewfinder(
     val qualityName by AppSettings.getVideoQuality(context).collectAsState(initial = "HIGH")
     val cameraLensName by AppSettings.getCameraLens(context).collectAsState(initial = "BACK")
     val savedAspectRatio by AppSettings.getAspectRatio(context).collectAsState(initial = "16:9")
+    val savedFarFocusEnabled by AppSettings.isFarFocusEnabled(context).collectAsState(initial = false)
+    val savedFarFocusPreset by AppSettings.getFarFocusPreset(context).collectAsState(initial = "SMART_FAR")
+    val savedFarFocusDiopters by AppSettings.getFarFocusDiopters(context).collectAsState(initial = -1f)
 
     val recordingState by RecordingManager.recordingState.collectAsState()
     val isTorchOn by RecordingManager.isTorchOn.collectAsState()
     val zoomRatio by RecordingManager.zoomRatio.collectAsState()
     val isFarFocusOnly by RecordingManager.isFarFocusOnly.collectAsState()
     val farFocusPreset by RecordingManager.farFocusPreset.collectAsState()
+    val liveLensFocusDiopters by RecordingManager.liveLensFocusDiopters.collectAsState()
+    val manualFocusDiopters by RecordingManager.manualFocusDiopters.collectAsState()
+    val farFocusMaxDiopters by RecordingManager.farFocusMaxDiopters.collectAsState()
+    val isNearObjectBlocked by RecordingManager.isNearObjectBlocked.collectAsState()
     val selectedAspectRatio by RecordingManager.selectedAspectRatio.collectAsState()
     val exposureIndex by RecordingManager.exposureIndex.collectAsState()
     val exposureEvValue by RecordingManager.exposureEvValue.collectAsState()
@@ -96,9 +103,17 @@ fun DualFrameViewfinder(
     val activeQualityDesc by RecordingManager.activeQualityDescription.collectAsState()
 
     var showExposureSlider by remember { mutableStateOf(false) }
+    var showFarFocusPanel by remember { mutableStateOf(false) }
 
     LaunchedEffect(savedAspectRatio) {
         RecordingManager.setAspectRatio(savedAspectRatio)
+    }
+
+    LaunchedEffect(savedFarFocusEnabled, savedFarFocusPreset, savedFarFocusDiopters) {
+        val preset = RecordingManager.parseFarFocusPreset(savedFarFocusPreset)
+        RecordingManager.setSavedFarFocusDiopters(savedFarFocusDiopters)
+        RecordingManager.setFarFocusPreset(preset)
+        RecordingManager.setFarFocusOnly(savedFarFocusEnabled)
     }
 
     val targetQuality = RecordingManager.parseQuality(qualityName)
@@ -263,7 +278,7 @@ fun DualFrameViewfinder(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            // Infinity / Far Focus Status Pill (Tap to enable Infinity or cycle >15cm presets)
+            // Far Focus Mode Status Pill (Tap to enable Far Focus Mode or open fine-tune panel)
             Surface(
                 shape = RoundedCornerShape(20.dp),
                 color = if (isFarFocusOnly) Color(0xFF00E5FF).copy(alpha = 0.9f) else Color.Black.copy(alpha = 0.6f),
@@ -272,11 +287,18 @@ fun DualFrameViewfinder(
                     .testTag("far_focus_status_pill")
                     .clickable {
                         if (!isFarFocusOnly) {
-                            RecordingManager.toggleFarFocusOnly()
-                            android.widget.Toast.makeText(context, "Focus Locked at Infinity (>15cm)", android.widget.Toast.LENGTH_SHORT).show()
+                            RecordingManager.setFarFocusOnly(true)
+                            coroutineScope.launch {
+                                AppSettings.setFarFocusEnabled(context, true)
+                            }
+                            android.widget.Toast.makeText(
+                                context,
+                                "Far Focus Mode ON: ${farFocusPreset.label}",
+                                android.widget.Toast.LENGTH_SHORT
+                            ).show()
                         } else {
-                            val next = RecordingManager.cycleFarFocusPreset()
-                            android.widget.Toast.makeText(context, "${next.label}: ${next.description}", android.widget.Toast.LENGTH_SHORT).show()
+                            showExposureSlider = false
+                            showFarFocusPanel = !showFarFocusPanel
                         }
                     }
             ) {
@@ -292,7 +314,11 @@ fun DualFrameViewfinder(
                         modifier = Modifier.size(16.dp)
                     )
                     Text(
-                        text = if (isFarFocusOnly) "FOCUS: ${farFocusPreset.badge} (>15cm)" else "FOCUS: AUTO",
+                        text = when {
+                            isFarFocusOnly && isNearObjectBlocked -> "FAR MODE: BLOCKED <15cm"
+                            isFarFocusOnly -> "FAR MODE: ${farFocusPreset.badge} • Tune"
+                            else -> "FOCUS: AUTO"
+                        },
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
                         color = if (isFarFocusOnly) Color.Black else Color.White
@@ -312,6 +338,7 @@ fun DualFrameViewfinder(
                     modifier = Modifier
                         .testTag("exposure_value_badge")
                         .clickable {
+                            showFarFocusPanel = false
                             showExposureSlider = !showExposureSlider
                         }
                 ) {
@@ -376,6 +403,261 @@ fun DualFrameViewfinder(
                             fontWeight = FontWeight.Bold,
                             color = Color.White
                         )
+                    }
+                }
+            }
+        }
+
+        // Far Focus Mode Fine-Tune & Calibration Overlay Card
+        AnimatedVisibility(
+            visible = showFarFocusPanel && isFarFocusOnly,
+            enter = fadeIn() + slideInVertically { it / 2 },
+            exit = fadeOut() + slideOutVertically { it / 2 },
+            modifier = Modifier
+                .align(Alignment.Center)
+                .padding(horizontal = 20.dp)
+        ) {
+            Card(
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = Color.Black.copy(alpha = 0.88f)),
+                border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF00E5FF).copy(alpha = 0.65f)),
+                modifier = Modifier.fillMaxWidth(0.95f)
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Far Focus Mode (>15cm)",
+                            color = Color.White,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        val liveLabel = com.example.camera.FarFocusCalibrationHelper.formatDistanceLabel(liveLensFocusDiopters)
+                        Text(
+                            text = String.format(Locale.US, "%s (%.2f D)", liveLabel, liveLensFocusDiopters),
+                            color = Color(0xFF00E5FF),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
+                    // Mode Selector Chips
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        com.example.camera.FarFocusPreset.values().forEach { preset ->
+                            val selected = farFocusPreset == preset
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (selected) Color(0xFF00E5FF) else Color.White.copy(alpha = 0.14f),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("far_panel_mode_${preset.name.lowercase()}")
+                                    .clickable {
+                                        RecordingManager.setFarFocusPreset(preset)
+                                        coroutineScope.launch {
+                                            AppSettings.setFarFocusPreset(context, preset.name)
+                                            AppSettings.setFarFocusEnabled(context, true)
+                                        }
+                                    }
+                            ) {
+                                Text(
+                                    text = preset.badge,
+                                    color = if (selected) Color.Black else Color.White,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 8.dp),
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+
+                    Text(
+                        text = farFocusPreset.description,
+                        color = Color.White.copy(alpha = 0.78f),
+                        fontSize = 11.sp
+                    )
+
+                    // One-Tap Lock Current Sharp Focus button
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = Color(0xFF00E5FF).copy(alpha = 0.22f),
+                        border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF00E5FF)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("lock_current_sharp_focus_button")
+                            .clickable {
+                                val locked = RecordingManager.lockCurrentSharpFocus()
+                                coroutineScope.launch {
+                                    AppSettings.setFarFocusDiopters(context, locked)
+                                    AppSettings.setFarFocusPreset(context, com.example.camera.FarFocusPreset.HYPERFOCAL_INF.name)
+                                    AppSettings.setFarFocusEnabled(context, true)
+                                }
+                                android.widget.Toast.makeText(
+                                    context,
+                                    String.format(Locale.US, "Locked sharp focus at %.2f D (>15cm)", locked),
+                                    android.widget.Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Lock,
+                                contentDescription = null,
+                                tint = Color(0xFF00E5FF),
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Lock Current Sharp Focus",
+                                color = Color(0xFF00E5FF),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+
+                    // Live Fine-Tune Slider (strictly >15cm: 0.00 D .. farFocusMaxDiopters)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        IconButton(
+                            onClick = {
+                                val next = (manualFocusDiopters - 0.05f).coerceIn(0.0f, farFocusMaxDiopters)
+                                RecordingManager.setManualFarFocusDiopters(next)
+                                coroutineScope.launch {
+                                    AppSettings.setFarFocusDiopters(context, next)
+                                    AppSettings.setFarFocusPreset(context, com.example.camera.FarFocusPreset.MANUAL_FAR.name)
+                                }
+                            },
+                            modifier = Modifier
+                                .size(36.dp)
+                                .background(Color.White.copy(alpha = 0.15f), CircleShape)
+                        ) {
+                            Icon(Icons.Default.Remove, contentDescription = "Focus Further", tint = Color.White)
+                        }
+
+                        Slider(
+                            value = manualFocusDiopters.coerceIn(0.0f, farFocusMaxDiopters.coerceAtLeast(0.5f)),
+                            onValueChange = { newVal ->
+                                RecordingManager.setManualFarFocusDiopters(newVal)
+                            },
+                            onValueChangeFinished = {
+                                val saved = RecordingManager.manualFocusDiopters.value
+                                coroutineScope.launch {
+                                    AppSettings.setFarFocusDiopters(context, saved)
+                                    AppSettings.setFarFocusPreset(context, com.example.camera.FarFocusPreset.MANUAL_FAR.name)
+                                    AppSettings.setFarFocusEnabled(context, true)
+                                }
+                            },
+                            valueRange = 0.0f..farFocusMaxDiopters.coerceAtLeast(0.5f),
+                            colors = SliderDefaults.colors(
+                                thumbColor = Color(0xFF00E5FF),
+                                activeTrackColor = Color(0xFF00E5FF),
+                                inactiveTrackColor = Color.White.copy(alpha = 0.3f)
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("far_focus_fine_tune_slider")
+                        )
+
+                        IconButton(
+                            onClick = {
+                                val next = (manualFocusDiopters + 0.05f).coerceIn(0.0f, farFocusMaxDiopters)
+                                RecordingManager.setManualFarFocusDiopters(next)
+                                coroutineScope.launch {
+                                    AppSettings.setFarFocusDiopters(context, next)
+                                    AppSettings.setFarFocusPreset(context, com.example.camera.FarFocusPreset.MANUAL_FAR.name)
+                                }
+                            },
+                            modifier = Modifier
+                                .size(36.dp)
+                                .background(Color.White.copy(alpha = 0.15f), CircleShape)
+                        ) {
+                            Icon(Icons.Default.Add, contentDescription = "Focus Closer (>15cm)", tint = Color.White)
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "∞ Far (0.0 D)",
+                            color = Color.White.copy(alpha = 0.7f),
+                            fontSize = 10.sp
+                        )
+                        Text(
+                            text = String.format(Locale.US, "Slider: %.2f D", manualFocusDiopters),
+                            color = Color(0xFF00E5FF),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = String.format(Locale.US, ">15cm (%.1f D)", farFocusMaxDiopters),
+                            color = Color.White.copy(alpha = 0.7f),
+                            fontSize = 10.sp
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = Color.White.copy(alpha = 0.15f),
+                            modifier = Modifier.clickable {
+                                RecordingManager.resetFarFocusCalibration()
+                                coroutineScope.launch {
+                                    AppSettings.setFarFocusDiopters(context, -1f)
+                                    AppSettings.setFarFocusPreset(context, com.example.camera.FarFocusPreset.SMART_FAR.name)
+                                }
+                            }
+                        ) {
+                            Text(
+                                text = "Reset Smart >15cm",
+                                color = Color.White,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                            )
+                        }
+
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = Color(0xFF00E5FF).copy(alpha = 0.25f),
+                            modifier = Modifier.clickable {
+                                showFarFocusPanel = false
+                            }
+                        ) {
+                            Text(
+                                text = "Done",
+                                color = Color(0xFF00E5FF),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -520,7 +802,7 @@ fun DualFrameViewfinder(
             verticalArrangement = Arrangement.spacedBy(12.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            // Dedicated Infinity Focus Lock Button (>15cm)
+            // Dedicated Far Focus Mode Toggle Button (Infinity lock >15cm)
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(2.dp)
@@ -529,7 +811,17 @@ fun DualFrameViewfinder(
                     onClick = {
                         val willEnable = !isFarFocusOnly
                         RecordingManager.toggleFarFocusOnly()
-                        val msg = if (willEnable) "Infinity Focus Locked (>15cm)" else "Focus: Standard Auto"
+                        if (!willEnable) {
+                            showFarFocusPanel = false
+                        }
+                        coroutineScope.launch {
+                            AppSettings.setFarFocusEnabled(context, willEnable)
+                        }
+                        val msg = if (willEnable) {
+                            "Far Focus Mode ON: ${farFocusPreset.label} (Tap top pill to fine-tune)"
+                        } else {
+                            "Far Focus Mode OFF: Standard Auto Focus"
+                        }
                         android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_SHORT).show()
                     },
                     modifier = Modifier
@@ -547,13 +839,13 @@ fun DualFrameViewfinder(
                 ) {
                     Icon(
                         imageVector = if (isFarFocusOnly) Icons.Default.Lock else Icons.Default.Landscape,
-                        contentDescription = "Infinity Focus Lock (>15cm)",
+                        contentDescription = "Far Focus Mode (Infinity >15cm)",
                         tint = if (isFarFocusOnly) Color.Black else Color.White,
                         modifier = Modifier.size(24.dp)
                     )
                 }
                 Text(
-                    text = if (isFarFocusOnly) "∞ INF" else "AUTO",
+                    text = if (isFarFocusOnly) "FAR ∞" else "FAR",
                     fontSize = 9.sp,
                     fontWeight = FontWeight.ExtraBold,
                     color = if (isFarFocusOnly) Color(0xFF00E5FF) else Color.White.copy(alpha = 0.8f)
@@ -566,7 +858,10 @@ fun DualFrameViewfinder(
                 verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
                 IconButton(
-                    onClick = { showExposureSlider = !showExposureSlider },
+                    onClick = {
+                        showFarFocusPanel = false
+                        showExposureSlider = !showExposureSlider
+                    },
                     modifier = Modifier
                         .testTag("exposure_toggle_button")
                         .size(46.dp)

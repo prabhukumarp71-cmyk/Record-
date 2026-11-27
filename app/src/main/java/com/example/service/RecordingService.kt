@@ -161,6 +161,14 @@ class RecordingService : LifecycleService() {
 
                 val qualityStr = AppSettings.getVideoQuality(this@RecordingService).first()
                 val lensFacingStr = AppSettings.getCameraLens(this@RecordingService).first()
+                val farFocusEnabled = AppSettings.isFarFocusEnabled(this@RecordingService).first()
+                val farFocusPresetName = AppSettings.getFarFocusPreset(this@RecordingService).first()
+                val farFocusDiopters = AppSettings.getFarFocusDiopters(this@RecordingService).first()
+                val farFocusPreset = RecordingManager.parseFarFocusPreset(farFocusPresetName)
+                RecordingManager.setSavedFarFocusDiopters(farFocusDiopters)
+                RecordingManager.setFarFocusPreset(farFocusPreset)
+                RecordingManager.setFarFocusOnly(farFocusEnabled)
+
                 val quality = RecordingManager.parseQuality(qualityStr)
                 val lensFacing = if (lensFacingStr == "FRONT") {
                     androidx.camera.core.CameraSelector.LENS_FACING_FRONT

@@ -38,12 +38,48 @@ class ExampleUnitTest {
   fun testFarFocusPresets() {
     val presets = com.example.camera.FarFocusPreset.values()
     assertTrue(presets.isNotEmpty())
-    assertEquals(com.example.camera.FarFocusPreset.INFINITY, presets.first())
-    assertEquals(0.0f, com.example.camera.FarFocusPreset.INFINITY.focusDiopters, 0.0001f)
-    // All presets must focus strictly beyond 15cm (1 / 0.15m = 6.67 diopters); max allowed here is 2.0 diopters (50cm)
-    presets.forEach { preset ->
-      assertTrue("Preset ${preset.name} diopters must be >= 0.0f", preset.focusDiopters >= 0.0f)
-      assertTrue("Preset ${preset.name} must focus beyond 15cm", preset.focusDiopters <= 2.0f)
-    }
+    assertEquals(com.example.camera.FarFocusPreset.SMART_FAR, presets.first())
+    assertTrue(com.example.camera.FarFocusPreset.SMART_FAR.usesSmartGuard)
+    assertEquals(com.example.camera.FarFocusPreset.SMART_FAR, com.example.camera.FarFocusCalibrationHelper.parsePreset("INFINITY"))
+
+    // Calibrated 10D lens (10cm min focus): cutoff must be <= 5.0D (>= 20cm), strictly rejecting <= 15cm (6.67D)
+    val cutoffCalibrated = com.example.camera.FarFocusCalibrationHelper.computeNearCutoffDiopters(10.0f, isCalibrated = true)
+    assertTrue("Cutoff must exclude 15cm (6.67D)", cutoffCalibrated <= 5.0f)
+
+    // Calibrated phone with hyperfocal = 0.35D uses OEM hyperfocal rather than blind 0.0f VCM stop
+    val hyperfocalResolved = com.example.camera.FarFocusCalibrationHelper.resolveSafeInfinityDiopters(
+      minFocusDistanceDiopters = 10.0f,
+      hyperfocalDiopters = 0.35f,
+      isCalibrated = true
+    )
+    assertEquals(0.35f, hyperfocalResolved, 0.001f)
+
+    // Uncalibrated phone with hyperfocal = 0.0f avoids blind 0.0f dead stop when no live AF or user calibration exists
+    val uncalibratedFallback = com.example.camera.FarFocusCalibrationHelper.resolveSafeInfinityDiopters(
+      minFocusDistanceDiopters = 10.0f,
+      hyperfocalDiopters = 0.0f,
+      isCalibrated = false
+    )
+    assertTrue("Fallback must stay > 0.0f to avoid VCM mechanical over-travel blur", uncalibratedFallback > 0.05f)
+    assertTrue("Fallback must remain in far range", uncalibratedFallback <= 2.0f)
+
+    // Live verified sharp AF reading takes priority over generic fallback
+    val liveVerified = com.example.camera.FarFocusCalibrationHelper.resolveSafeInfinityDiopters(
+      minFocusDistanceDiopters = 10.0f,
+      hyperfocalDiopters = 0.0f,
+      isCalibrated = false,
+      lastVerifiedFarDiopters = 0.72f
+    )
+    assertEquals(0.72f, liveVerified, 0.001f)
+
+    // User's manual slider / locked focus takes top priority and is clamped to <= cutoff
+    val userLocked = com.example.camera.FarFocusCalibrationHelper.resolveSafeInfinityDiopters(
+      minFocusDistanceDiopters = 10.0f,
+      hyperfocalDiopters = 0.35f,
+      isCalibrated = true,
+      lastVerifiedFarDiopters = 0.72f,
+      userCalibratedDiopters = 0.45f
+    )
+    assertEquals(0.45f, userLocked, 0.001f)
   }
 }

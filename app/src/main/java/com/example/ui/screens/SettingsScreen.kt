@@ -22,6 +22,7 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Crop
 import androidx.compose.material.icons.filled.HighQuality
+import androidx.compose.material.icons.filled.Landscape
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.RadioButtonChecked
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
@@ -61,7 +62,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.platform.testTag
 import com.example.camera.EmergencyKeyManager
+import com.example.camera.FarFocusPreset
 import com.example.camera.RecordingManager
 import com.example.settings.AppSettings
 import kotlinx.coroutines.launch
@@ -92,6 +95,8 @@ fun SettingsScreen(
     val isAudioEnabled by AppSettings.isAudioEnabled(context).collectAsState(initial = true)
     val isDualFormatEnabled by AppSettings.isDualFormatEnabled(context).collectAsState(initial = true)
     val targetFps by AppSettings.getTargetFps(context).collectAsState(initial = 30)
+    val isFarFocusEnabled by AppSettings.isFarFocusEnabled(context).collectAsState(initial = false)
+    val farFocusPresetName by AppSettings.getFarFocusPreset(context).collectAsState(initial = "SMART_FAR")
 
     var isAccessibilityEnabled by remember { mutableStateOf(false) }
 
@@ -318,6 +323,106 @@ fun SettingsScreen(
                                     )
                                     Text(
                                         text = option.subtitle,
+                                        fontSize = 12.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Far Focus Mode Section (Optical Infinity >15cm)
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)),
+                shape = RoundedCornerShape(16.dp)
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Landscape,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                            Column {
+                                Text(
+                                    text = "Far Focus Mode (>15cm)",
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 16.sp
+                                )
+                                Text(
+                                    text = "Keeps distant subjects (>15cm) razor sharp and blocks close-up focus within 15cm",
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        Switch(
+                            checked = isFarFocusEnabled,
+                            onCheckedChange = { checked ->
+                                scope.launch {
+                                    AppSettings.setFarFocusEnabled(context, checked)
+                                    val preset = RecordingManager.parseFarFocusPreset(farFocusPresetName)
+                                    RecordingManager.setFarFocusPreset(preset)
+                                    RecordingManager.setFarFocusOnly(checked)
+                                }
+                            },
+                            modifier = Modifier.testTag("settings_far_focus_switch")
+                        )
+                    }
+
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        val activePreset = RecordingManager.parseFarFocusPreset(farFocusPresetName)
+                        FarFocusPreset.values().forEach { preset ->
+                            val isSelected = activePreset == preset
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("far_focus_preset_${preset.name.lowercase()}")
+                                    .clickable {
+                                        scope.launch {
+                                            AppSettings.setFarFocusPreset(context, preset.name)
+                                            AppSettings.setFarFocusEnabled(context, true)
+                                            RecordingManager.setFarFocusPreset(preset)
+                                            RecordingManager.setFarFocusOnly(true)
+                                        }
+                                    }
+                                    .padding(vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                RadioButton(
+                                    selected = isSelected,
+                                    onClick = {
+                                        scope.launch {
+                                            AppSettings.setFarFocusPreset(context, preset.name)
+                                            AppSettings.setFarFocusEnabled(context, true)
+                                            RecordingManager.setFarFocusPreset(preset)
+                                            RecordingManager.setFarFocusOnly(true)
+                                        }
+                                    }
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = preset.label,
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
+                                        fontSize = 15.sp
+                                    )
+                                    Text(
+                                        text = preset.description,
                                         fontSize = 12.sp,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )

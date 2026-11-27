@@ -5,6 +5,7 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -20,6 +21,46 @@ object AppSettings {
     val KEY_DUAL_FORMAT_ENABLED = booleanPreferencesKey("dual_format_enabled")
     val KEY_TARGET_FPS = intPreferencesKey("target_fps")
     val KEY_ASPECT_RATIO = stringPreferencesKey("aspect_ratio")
+    val KEY_FAR_FOCUS_ENABLED = booleanPreferencesKey("far_focus_enabled")
+    val KEY_FAR_FOCUS_PRESET = stringPreferencesKey("far_focus_preset")
+    val KEY_FAR_FOCUS_DIOPTERS = floatPreferencesKey("far_focus_diopters")
+
+    fun isFarFocusEnabled(context: Context): Flow<Boolean> {
+        return context.dataStore.data.map { preferences ->
+            preferences[KEY_FAR_FOCUS_ENABLED] ?: false
+        }
+    }
+
+    suspend fun setFarFocusEnabled(context: Context, enabled: Boolean) {
+        context.dataStore.edit { preferences ->
+            preferences[KEY_FAR_FOCUS_ENABLED] = enabled
+        }
+    }
+
+    fun getFarFocusPreset(context: Context): Flow<String> {
+        return context.dataStore.data.map { preferences ->
+            preferences[KEY_FAR_FOCUS_PRESET] ?: "SMART_FAR"
+        }
+    }
+
+    suspend fun setFarFocusPreset(context: Context, presetName: String) {
+        context.dataStore.edit { preferences ->
+            preferences[KEY_FAR_FOCUS_PRESET] = presetName
+        }
+    }
+
+    /** Returns -1f if user has not manually calibrated/locked a custom diopter value yet. */
+    fun getFarFocusDiopters(context: Context): Flow<Float> {
+        return context.dataStore.data.map { preferences ->
+            preferences[KEY_FAR_FOCUS_DIOPTERS] ?: -1f
+        }
+    }
+
+    suspend fun setFarFocusDiopters(context: Context, diopters: Float) {
+        context.dataStore.edit { preferences ->
+            preferences[KEY_FAR_FOCUS_DIOPTERS] = diopters
+        }
+    }
 
     fun getAspectRatio(context: Context): Flow<String> {
         return context.dataStore.data.map { preferences ->

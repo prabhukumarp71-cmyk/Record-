@@ -4,8 +4,11 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
+import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
 import android.media.CamcorderProfile
 import android.os.Build
 import android.util.Log
@@ -47,18 +50,6 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Locale
-
-enum class FarFocusPreset(
-    val label: String,
-    val badge: String,
-    val focusDiopters: Float,
-    val description: String
-) {
-    INFINITY("Infinity (∞)", "∞ INFINITY", 0.0f, "Optical infinity focus (>15cm, ignores close objects)"),
-    FAR_3M("Far (3m+)", "FAR 3m+", 1.0f / 3.0f, "Manual focus locked at 3m to infinity"),
-    ROOM_1M("Mid (1m+)", "MID 1m+", 1.0f, "Manual focus locked at 1m (ignores <15cm)"),
-    DESK_50CM("50cm+", "50cm+ FAR", 2.0f, "Manual focus locked at 50cm (ignores <15cm)")
-}
 
 object VideoBitrateConfig {
     const val BITRATE_UHD_4K = 55_000_000
@@ -111,18 +102,138 @@ object RecordingManager {
     private val _exposureCompensation = MutableStateFlow(0f)
     val exposureCompensation: StateFlow<Float> = _exposureCompensation
 
-    private val _isFocusLocked = MutableStateFlow(true)
+    private val _isFocusLocked = MutableStateFlow(false)
     val isFocusLocked: StateFlow<Boolean> = _isFocusLocked
 
-    private val _isFarFocusOnly = MutableStateFlow(true)
+    private val _isFarFocusOnly = MutableStateFlow(false)
     val isFarFocusOnly: StateFlow<Boolean> = _isFarFocusOnly
 
-    private val _farFocusPreset = MutableStateFlow(FarFocusPreset.INFINITY)
+    private val _farFocusPreset = MutableStateFlow(FarFocusPreset.SMART_FAR)
     val farFocusPreset: StateFlow<FarFocusPreset> = _farFocusPreset
+
+    private val _liveLensFocusDiopters = MutableStateFlow(0.0f)
+    val liveLensFocusDiopters: StateFlow<Float> = _liveLensFocusDiopters
+
+    private val _manualFocusDiopters = MutableStateFlow(0.35f)
+    val manualFocusDiopters: StateFlow<Float> = _manualFocusDiopters
+
+    private val _farFocusMaxDiopters = MutableStateFlow(FarFocusCalibrationHelper.MAX_FAR_DIOPTERS_CALIBRATED)
+    val farFocusMaxDiopters: StateFlow<Float> = _farFocusMaxDiopters
+
+    private val _isNearObjectBlocked = MutableStateFlow(false)
+    val isNearObjectBlocked: StateFlow<Boolean> = _isNearObjectBlocked
+
+    private var cameraMinFocusDiopters: Float = 0.0f
+    private var cameraHyperfocalDiopters: Float = 0.0f
+    private var cameraFocusCalibrated: Boolean = false
+    private var lastVerifiedFarDiopters: Float? = null
+    private var userCalibratedFarDiopters: Float? = null
+    private var lastFocusUiUpdateMs: Long = 0L
+    private var nearFocusStrikeCount: Int = 0
+    private var smartGuardBlockedUntilMs: Long = 0L
+    private var isSmartGuardLockActive: Boolean = false
+
+    private val focusGuardCaptureCallback = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(
+            session: CameraCaptureSession,
+            request: CaptureRequest,
+            result: TotalCaptureResult
+        ) {
+            val dist = result.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: return
+            if (!dist.isFinite()) return
+
+            val now = System.currentTimeMillis()
+            if (now - lastFocusUiUpdateMs >= 100L) {
+                lastFocusUiUpdateMs = now
+                _liveLensFocusDiopters.value = dist
+            }
+
+            val cutoff = _farFocusMaxDiopters.value
+            val afState = result.get(CaptureResult.CONTROL_AF_STATE)
+            val isSharpAf = afState == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED ||
+                afState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED
+
+            // Learn the exact proven-sharp far focus position for this phone's lens
+            if (dist in 0.0f..cutoff && isSharpAf) {
+                lastVerifiedFarDiopters = dist
+            }
+
+            // Smart >15cm Guard: keep far video razor sharp via calibrated AF,
+            // and immediately snap back to verified far distance if lens pulls inside ~15-20cm
+            if (_isFarFocusOnly.value && _farFocusPreset.value.usesSmartGuard && cameraMinFocusDiopters > 0f) {
+                if (isSmartGuardLockActive) {
+                    if (now >= smartGuardBlockedUntilMs) {
+                        isSmartGuardLockActive = false
+                        _isNearObjectBlocked.value = false
+                        nearFocusStrikeCount = 0
+                        val cam = camera
+                        val ctx = currentContext
+                        if (cam != null && ctx != null) {
+                            ContextCompat.getMainExecutor(ctx).execute {
+                                if (_isFarFocusOnly.value && _farFocusPreset.value.usesSmartGuard && camera == cam) {
+                                    applyContinuousVideoAfOptions(cam)
+                                }
+                            }
+                        }
+                    }
+                } else if (dist > cutoff) {
+                    nearFocusStrikeCount++
+                    if (nearFocusStrikeCount >= 2) {
+                        isSmartGuardLockActive = true
+                        _isNearObjectBlocked.value = true
+                        smartGuardBlockedUntilMs = now + 3500L
+                        nearFocusStrikeCount = 0
+                        val safeDiopters = resolveActiveFarDiopters()
+                        val cam = camera
+                        val ctx = currentContext
+                        if (cam != null && ctx != null) {
+                            ContextCompat.getMainExecutor(ctx).execute {
+                                if (_isFarFocusOnly.value && _farFocusPreset.value.usesSmartGuard && camera == cam) {
+                                    applyManualFocusOptions(cam, safeDiopters)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    nearFocusStrikeCount = 0
+                }
+            }
+        }
+    }
+
+    fun parseFarFocusPreset(name: String): FarFocusPreset {
+        return FarFocusCalibrationHelper.parsePreset(name)
+    }
+
+    fun resolveActiveFarDiopters(): Float {
+        val cutoff = _farFocusMaxDiopters.value
+        if (_farFocusPreset.value == FarFocusPreset.MANUAL_FAR) {
+            return _manualFocusDiopters.value.coerceIn(0.0f, cutoff)
+        }
+        return FarFocusCalibrationHelper.resolveSafeInfinityDiopters(
+            minFocusDistanceDiopters = cameraMinFocusDiopters,
+            hyperfocalDiopters = cameraHyperfocalDiopters,
+            isCalibrated = cameraFocusCalibrated,
+            lastVerifiedFarDiopters = lastVerifiedFarDiopters,
+            userCalibratedDiopters = userCalibratedFarDiopters
+        )
+    }
+
+    fun setSavedFarFocusDiopters(diopters: Float) {
+        if (diopters >= 0.0f && diopters.isFinite()) {
+            val clamped = diopters.coerceIn(0.0f, _farFocusMaxDiopters.value)
+            userCalibratedFarDiopters = clamped
+            _manualFocusDiopters.value = clamped
+        } else {
+            userCalibratedFarDiopters = null
+        }
+    }
 
     fun setFarFocusPreset(preset: FarFocusPreset) {
         _farFocusPreset.value = preset
-        setFarFocusOnly(true, preset.focusDiopters)
+        if (_isFarFocusOnly.value) {
+            setFarFocusOnly(true)
+        }
     }
 
     fun cycleFarFocusPreset(): FarFocusPreset {
@@ -130,8 +241,55 @@ object RecordingManager {
         val nextIdx = (presets.indexOf(_farFocusPreset.value) + 1) % presets.size
         val next = presets[nextIdx]
         _farFocusPreset.value = next
-        setFarFocusOnly(true, next.focusDiopters)
+        setFarFocusOnly(true)
         return next
+    }
+
+    @androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
+    fun setManualFarFocusDiopters(diopters: Float) {
+        val clamped = diopters.coerceIn(0.0f, _farFocusMaxDiopters.value)
+        userCalibratedFarDiopters = clamped
+        _manualFocusDiopters.value = clamped
+        _farFocusPreset.value = FarFocusPreset.MANUAL_FAR
+        _isFarFocusOnly.value = true
+        _isFocusLocked.value = true
+        _isNearObjectBlocked.value = false
+        isSmartGuardLockActive = false
+        humanTracker.setFarFocusOnly(true)
+        val currentCam = camera ?: return
+        applyManualFocusOptions(currentCam, clamped)
+    }
+
+    @androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
+    fun lockCurrentSharpFocus(): Float {
+        val cutoff = _farFocusMaxDiopters.value
+        val live = _liveLensFocusDiopters.value
+        val captured = if (live.isFinite() && live in 0.0f..cutoff && cameraMinFocusDiopters > 0f) {
+            live
+        } else {
+            resolveActiveFarDiopters()
+        }
+        userCalibratedFarDiopters = captured
+        _manualFocusDiopters.value = captured
+        _farFocusPreset.value = FarFocusPreset.HYPERFOCAL_INF
+        _isFarFocusOnly.value = true
+        _isFocusLocked.value = true
+        _isNearObjectBlocked.value = false
+        isSmartGuardLockActive = false
+        humanTracker.setFarFocusOnly(true)
+        val currentCam = camera
+        if (currentCam != null) {
+            applyManualFocusOptions(currentCam, captured)
+        }
+        return captured
+    }
+
+    fun resetFarFocusCalibration() {
+        userCalibratedFarDiopters = null
+        _farFocusPreset.value = FarFocusPreset.SMART_FAR
+        if (_isFarFocusOnly.value) {
+            setFarFocusOnly(true)
+        }
     }
 
     private val _isAeLocked = MutableStateFlow(false)
@@ -425,10 +583,35 @@ object RecordingManager {
                 }
                 val bindAfModes = camera2InfoForBind?.getCameraCharacteristic(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: intArrayOf()
                 val bindMinFocusDist = camera2InfoForBind?.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0.0f
-                val canLockManualFocus = bindAfModes.contains(CaptureRequest.CONTROL_AF_MODE_OFF) && bindMinFocusDist > 0f
+                val bindHyperfocalDist = camera2InfoForBind?.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_HYPERFOCAL_DISTANCE) ?: 0.0f
+                val bindCalibration = camera2InfoForBind?.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_FOCUS_DISTANCE_CALIBRATION)
+                    ?: CameraCharacteristics.LENS_INFO_FOCUS_DISTANCE_CALIBRATION_UNCALIBRATED
+                val isCalibrated = bindCalibration == CameraCharacteristics.LENS_INFO_FOCUS_DISTANCE_CALIBRATION_CALIBRATED ||
+                    bindCalibration == CameraCharacteristics.LENS_INFO_FOCUS_DISTANCE_CALIBRATION_APPROXIMATE
 
-                if (_isFarFocusOnly.value && canLockManualFocus) {
-                    val targetDiopters = _farFocusPreset.value.focusDiopters.coerceIn(0.0f, bindMinFocusDist)
+                if (boundLensFacing != lensFacing) {
+                    lastVerifiedFarDiopters = null
+                }
+                cameraMinFocusDiopters = bindMinFocusDist
+                cameraHyperfocalDiopters = bindHyperfocalDist
+                cameraFocusCalibrated = isCalibrated
+                val nearCutoff = FarFocusCalibrationHelper.computeNearCutoffDiopters(bindMinFocusDist, isCalibrated)
+                _farFocusMaxDiopters.value = nearCutoff
+                if (userCalibratedFarDiopters == null) {
+                    _manualFocusDiopters.value = FarFocusCalibrationHelper.resolveSafeInfinityDiopters(
+                        minFocusDistanceDiopters = bindMinFocusDist,
+                        hyperfocalDiopters = bindHyperfocalDist,
+                        isCalibrated = isCalibrated,
+                        lastVerifiedFarDiopters = lastVerifiedFarDiopters,
+                        userCalibratedDiopters = null
+                    )
+                }
+
+                val canLockManualFocus = bindAfModes.contains(CaptureRequest.CONTROL_AF_MODE_OFF) && bindMinFocusDist > 0f
+                val shouldBindManualLock = _isFarFocusOnly.value && !_farFocusPreset.value.usesSmartGuard && canLockManualFocus
+
+                if (shouldBindManualLock) {
+                    val targetDiopters = resolveActiveFarDiopters().coerceIn(0.0f, bindMinFocusDist)
                     camera2Extender.setCaptureRequestOption(
                         CaptureRequest.CONTROL_AF_MODE,
                         CaptureRequest.CONTROL_AF_MODE_OFF
@@ -490,9 +673,10 @@ object RecordingManager {
 
                 val previewBuilder = Preview.Builder()
                     .setTargetAspectRatio(androidx.camera.core.AspectRatio.RATIO_16_9)
-                if (_isFarFocusOnly.value && canLockManualFocus) {
-                    val targetDiopters = _farFocusPreset.value.focusDiopters.coerceIn(0.0f, bindMinFocusDist)
-                    val previewExtender = Camera2Interop.Extender(previewBuilder)
+                val previewExtender = Camera2Interop.Extender(previewBuilder)
+                previewExtender.setSessionCaptureCallback(focusGuardCaptureCallback)
+                if (shouldBindManualLock) {
+                    val targetDiopters = resolveActiveFarDiopters().coerceIn(0.0f, bindMinFocusDist)
                     previewExtender.setCaptureRequestOption(
                         CaptureRequest.CONTROL_AF_MODE,
                         CaptureRequest.CONTROL_AF_MODE_OFF
@@ -586,7 +770,7 @@ object RecordingManager {
                 }
 
                 if (_isFarFocusOnly.value) {
-                    setFarFocusOnly(true, _farFocusPreset.value.focusDiopters)
+                    setFarFocusOnly(true)
                 }
 
                 applyCameraSettings()
@@ -612,6 +796,28 @@ object RecordingManager {
     }
 
     @androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
+    private fun applyContinuousVideoAfOptions(currentCam: Camera) {
+        val camera2Control = Camera2CameraControl.from(currentCam.cameraControl)
+        val camera2Info = try {
+            Camera2CameraInfo.from(currentCam.cameraInfo)
+        } catch (_: Exception) {
+            null
+        }
+        val afModes = camera2Info?.getCameraCharacteristic(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: intArrayOf()
+        val afMode = if (afModes.contains(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)) {
+            CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+        } else if (afModes.contains(CaptureRequest.CONTROL_AF_MODE_AUTO)) {
+            CaptureRequest.CONTROL_AF_MODE_AUTO
+        } else {
+            CaptureRequest.CONTROL_AF_MODE_OFF
+        }
+        val builder = CaptureRequestOptions.Builder()
+            .setCaptureRequestOption(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_HIGH_QUALITY)
+            .setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, afMode)
+        camera2Control.setCaptureRequestOptions(builder.build())
+    }
+
+    @androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
     private fun applyManualFocusOptions(currentCam: Camera, focusDiopters: Float) {
         val camera2Control = Camera2CameraControl.from(currentCam.cameraControl)
         val camera2Info = try {
@@ -630,60 +836,52 @@ object RecordingManager {
             builder.setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
             builder.setCaptureRequestOption(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
             builder.setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, targetDiopter)
-            Log.d(TAG, "Infinity/Far Focus locked: CONTROL_AF_MODE_OFF, LENS_FOCUS_DISTANCE=$targetDiopter diopters (minDist=$minFocusDistance)")
+            Log.d(TAG, "Far Focus locked: CONTROL_AF_MODE_OFF, LENS_FOCUS_DISTANCE=$targetDiopter D (minDist=$minFocusDistance, hyperfocal=$cameraHyperfocalDiopters)")
         } else if (afModes.contains(CaptureRequest.CONTROL_AF_MODE_OFF)) {
-            // Fixed-focus lens (minFocusDistance == 0.0f): already focused at infinity/hyperfocal
             builder.setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
             builder.setCaptureRequestOption(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
-            Log.d(TAG, "Fixed-focus lens detected: CONTROL_AF_MODE_OFF at optical infinity")
+            Log.d(TAG, "Fixed-focus lens detected: already focused at optical hyperfocal/infinity")
         }
 
-        val options = builder.build()
-        camera2Control.setCaptureRequestOptions(options)
+        camera2Control.setCaptureRequestOptions(builder.build())
     }
 
     @androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
-    fun setFarFocusOnly(enabled: Boolean, focusDiopters: Float = _farFocusPreset.value.focusDiopters) {
+    fun setFarFocusOnly(enabled: Boolean, focusDiopters: Float? = null) {
         _isFarFocusOnly.value = enabled
-        _isFocusLocked.value = enabled
+        _isFocusLocked.value = enabled && !_farFocusPreset.value.usesSmartGuard
+        isSmartGuardLockActive = false
+        _isNearObjectBlocked.value = false
+        nearFocusStrikeCount = 0
         humanTracker.setFarFocusOnly(enabled)
         val currentCam = camera ?: return
         val cameraControl = currentCam.cameraControl
-        val camera2Control = Camera2CameraControl.from(cameraControl)
-        val camera2Info = try {
-            Camera2CameraInfo.from(currentCam.cameraInfo)
-        } catch (_: Exception) {
-            null
-        }
-
-        val afModes = camera2Info?.getCameraCharacteristic(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: intArrayOf()
 
         if (enabled) {
-            val cancelFuture = cameraControl.cancelFocusAndMetering()
-            applyManualFocusOptions(currentCam, focusDiopters)
-            val ctx = currentContext
-            if (ctx != null) {
-                cancelFuture.addListener({
-                    if (_isFarFocusOnly.value && camera == currentCam) {
-                        applyManualFocusOptions(currentCam, _farFocusPreset.value.focusDiopters)
-                    }
-                }, ContextCompat.getMainExecutor(ctx))
+            if (_farFocusPreset.value.usesSmartGuard) {
+                // Smart >15cm Guard: razor-sharp calibrated Continuous Video AF for >15cm;
+                // focusGuardCaptureCallback blocks close objects (<15cm) automatically.
+                cameraControl.cancelFocusAndMetering()
+                applyContinuousVideoAfOptions(currentCam)
+                Log.d(TAG, "Far Focus Mode: Enabled Smart >15cm Guard (cutoff=${_farFocusMaxDiopters.value} D)")
+            } else {
+                val targetDiopters = focusDiopters ?: resolveActiveFarDiopters()
+                val cancelFuture = cameraControl.cancelFocusAndMetering()
+                applyManualFocusOptions(currentCam, targetDiopters)
+                val ctx = currentContext
+                if (ctx != null) {
+                    cancelFuture.addListener({
+                        if (_isFarFocusOnly.value && !_farFocusPreset.value.usesSmartGuard && camera == currentCam) {
+                            applyManualFocusOptions(currentCam, resolveActiveFarDiopters())
+                        }
+                    }, ContextCompat.getMainExecutor(ctx))
+                }
             }
         } else {
             cameraControl.cancelFocusAndMetering()
             humanTracker.clearSelectedPerson()
-            val restoreAfMode = if (afModes.contains(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)) {
-                CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
-            } else if (afModes.contains(CaptureRequest.CONTROL_AF_MODE_AUTO)) {
-                CaptureRequest.CONTROL_AF_MODE_AUTO
-            } else {
-                CaptureRequest.CONTROL_AF_MODE_OFF
-            }
-            val builder = CaptureRequestOptions.Builder()
-                .setCaptureRequestOption(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_HIGH_QUALITY)
-                .setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, restoreAfMode)
-            camera2Control.setCaptureRequestOptions(builder.build())
-            Log.d(TAG, "Restored Continuous Video Auto-Focus mode: $restoreAfMode")
+            applyContinuousVideoAfOptions(currentCam)
+            Log.d(TAG, "Far Focus Mode OFF: Restored Standard Continuous Video Auto-Focus")
         }
     }
 
@@ -710,11 +908,7 @@ object RecordingManager {
 
     fun toggleFarFocusOnly() {
         val next = !_isFarFocusOnly.value
-        if (next) {
-            setFarFocusOnly(true, _farFocusPreset.value.focusDiopters)
-        } else {
-            setFarFocusOnly(false)
-        }
+        setFarFocusOnly(next)
     }
 
     fun toggleFocusLock() {
@@ -743,18 +937,34 @@ object RecordingManager {
         val currentCam = camera ?: return
 
         if (_isFarFocusOnly.value) {
-            // While Infinity/Far focus is locked, allow exposure metering (FLAG_AE) only so AF never unlocks to close objects
             val factory = SurfaceOrientedMeteringPointFactory(1f, 1f)
             val point = factory.createPoint(x.coerceIn(0f, 1f), y.coerceIn(0f, 1f))
-            val aeOnlyAction = FocusMeteringAction.Builder(point, FocusMeteringAction.FLAG_AE)
-                .setAutoCancelDuration(3, java.util.concurrent.TimeUnit.SECONDS)
-                .build()
-            try {
-                currentCam.cameraControl.startFocusAndMetering(aeOnlyAction)
-            } catch (e: Exception) {
-                Log.w(TAG, "Error AE-only metering in infinity focus mode: ${e.message}")
+            if (_farFocusPreset.value.usesSmartGuard) {
+                // Allow tapping a distant subject to snap sharp focus; >15cm guard still blocks near pulls
+                isSmartGuardLockActive = false
+                _isNearObjectBlocked.value = false
+                nearFocusStrikeCount = 0
+                applyContinuousVideoAfOptions(currentCam)
+                val action = FocusMeteringAction.Builder(point, FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE)
+                    .setAutoCancelDuration(3, java.util.concurrent.TimeUnit.SECONDS)
+                    .build()
+                try {
+                    currentCam.cameraControl.startFocusAndMetering(action)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Error Smart Far focusAtPoint: ${e.message}")
+                }
+            } else {
+                // Locked Infinity/Manual Far mode: exposure metering only so focus never unlocks to <15cm
+                val aeOnlyAction = FocusMeteringAction.Builder(point, FocusMeteringAction.FLAG_AE)
+                    .setAutoCancelDuration(3, java.util.concurrent.TimeUnit.SECONDS)
+                    .build()
+                try {
+                    currentCam.cameraControl.startFocusAndMetering(aeOnlyAction)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Error AE-only metering in locked far focus mode: ${e.message}")
+                }
+                applyManualFocusOptions(currentCam, resolveActiveFarDiopters())
             }
-            applyManualFocusOptions(currentCam, _farFocusPreset.value.focusDiopters)
             applyCameraSettings()
             return
         }
