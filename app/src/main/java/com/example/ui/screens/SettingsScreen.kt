@@ -96,7 +96,7 @@ fun SettingsScreen(
     val isDualFormatEnabled by AppSettings.isDualFormatEnabled(context).collectAsState(initial = true)
     val targetFps by AppSettings.getTargetFps(context).collectAsState(initial = 30)
     val isFarFocusEnabled by AppSettings.isFarFocusEnabled(context).collectAsState(initial = false)
-    val farFocusPresetName by AppSettings.getFarFocusPreset(context).collectAsState(initial = "SMART_FAR")
+    val farFocusPresetName by AppSettings.getFarFocusPreset(context).collectAsState(initial = "AF_LOCK_FAR")
 
     var isAccessibilityEnabled by remember { mutableStateOf(false) }
 

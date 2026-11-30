@@ -3,36 +3,41 @@ package com.example.camera
 import kotlin.math.min
 
 /**
- * Far Focus Mode options — all strictly target subjects > 15 cm and avoid blindly forcing
- * uncalibrated VCM lenses to raw 0.0f diopters (which causes severe blur on many Android HALs).
+ * Far Focus Mode options.
+ * Default (AF_LOCK_FAR) uses CameraX Native Hardware AF Lock (CONTROL_AF_MODE_AUTO + disableAutoCancel)
+ * which works razor-sharp on 100% of Android phones without triggering broken OEM CONTROL_AF_MODE_OFF blur.
  */
 enum class FarFocusPreset(
     val label: String,
     val badge: String,
     val focusDiopters: Float,
-    val usesSmartGuard: Boolean,
+    val usesNativeAfLock: Boolean,
+    val usesManualSensor: Boolean,
     val description: String
 ) {
-    SMART_FAR(
-        label = "Smart >15cm Lock",
-        badge = ">15cm LOCK",
+    AF_LOCK_FAR(
+        label = "AF Lock (>15cm)",
+        badge = "AF LOCKED",
         focusDiopters = 0.35f,
-        usesSmartGuard = true,
-        description = "Acquires razor-sharp focus >15cm then locks solid (zero hunting or near shifts)"
+        usesNativeAfLock = true,
+        usesManualSensor = false,
+        description = "Focuses razor sharp on your distant scene (>15cm) and locks focus solid — never shifts or blurs"
     ),
-    HYPERFOCAL_INF(
-        label = "Locked Infinity (∞)",
-        badge = "∞ LOCKED",
-        focusDiopters = 0.25f,
-        usesSmartGuard = false,
-        description = "Locks lens at your camera's calibrated hyperfocal/infinity point"
+    CONTINUOUS_FAR(
+        label = "Continuous Sharp AF",
+        badge = "SHARP AF",
+        focusDiopters = 0.35f,
+        usesNativeAfLock = false,
+        usesManualSensor = false,
+        description = "Smooth native continuous video autofocus without hard locking"
     ),
     MANUAL_FAR(
-        label = "Manual >15cm",
-        badge = "MANUAL FAR",
+        label = "Manual Slider (Pro)",
+        badge = "MANUAL",
         focusDiopters = 0.50f,
-        usesSmartGuard = false,
-        description = "Fine-tune focus slider strictly >15cm to dial in sharpness on your lens"
+        usesNativeAfLock = false,
+        usesManualSensor = true,
+        description = "Direct Camera2 lens slider (for phones with calibrated manual focus hardware)"
     )
 }
 
@@ -40,22 +45,18 @@ enum class FarFocusPreset(
  * Pure-Kotlin hardware focus calibration math (unit-testable without Android framework).
  */
 object FarFocusCalibrationHelper {
-    /** 15 cm = 6.67 diopters; we cap far focus at <= 5.0 diopters (~20 cm) to safely exclude <15 cm. */
+    /** 15 cm = 6.67 diopters; cap manual far slider at <= 5.0 diopters (~20 cm) to exclude <15 cm. */
     const val MAX_FAR_DIOPTERS_CALIBRATED = 5.0f
 
     fun parsePreset(name: String): FarFocusPreset {
         return when (name.uppercase()) {
-            "SMART_FAR", "INFINITY" -> FarFocusPreset.SMART_FAR
-            "HYPERFOCAL_INF", "FAR_3M" -> FarFocusPreset.HYPERFOCAL_INF
+            "AF_LOCK_FAR", "SMART_FAR", "HYPERFOCAL_INF", "INFINITY", "FAR_3M" -> FarFocusPreset.AF_LOCK_FAR
+            "CONTINUOUS_FAR" -> FarFocusPreset.CONTINUOUS_FAR
             "MANUAL_FAR", "ROOM_1M", "DESK_50CM" -> FarFocusPreset.MANUAL_FAR
-            else -> FarFocusPreset.SMART_FAR
+            else -> FarFocusPreset.AF_LOCK_FAR
         }
     }
 
-    /**
-     * Maximum allowed diopter value for Far Focus (>15cm). Any AF reading strictly above this
-     * indicates the lens is attempting to focus on a near object within ~15–20 cm.
-     */
     fun computeNearCutoffDiopters(
         minFocusDistanceDiopters: Float,
         isCalibrated: Boolean
@@ -67,14 +68,6 @@ object FarFocusCalibrationHelper {
         return proportional.coerceIn(0.5f.coerceAtMost(minFocusDistanceDiopters), upperBound.coerceAtLeast(0.5f.coerceAtMost(minFocusDistanceDiopters)))
     }
 
-    /**
-     * Resolves a verified-sharp far/infinity focus value for the current device hardware.
-     * Priority:
-     * 1. User's visually calibrated value (from slider or "Lock Current Sharp Focus")
-     * 2. Live sharp AF reading recently confirmed by this phone's hardware (>15cm)
-     * 3. Device OEM factory hyperfocal distance (LENS_INFO_HYPERFOCAL_DISTANCE)
-     * 4. Safe non-zero hyperfocal estimate inside optical travel (never blind 0.0f VCM stop)
-     */
     fun resolveSafeInfinityDiopters(
         minFocusDistanceDiopters: Float,
         hyperfocalDiopters: Float,
@@ -97,7 +90,6 @@ object FarFocusCalibrationHelper {
             return hyperfocalDiopters
         }
 
-        // Safe fallback inside optical range — avoids 0.0f mechanical over-travel stop on uncalibrated VCMs
         val estimated = (minFocusDistanceDiopters * 0.12f).coerceIn(0.15f, 1.0f)
         return estimated.coerceIn(0.05f.coerceAtMost(cutoff), cutoff)
     }

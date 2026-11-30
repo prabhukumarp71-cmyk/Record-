@@ -39,7 +39,7 @@ object AppSettings {
 
     fun getFarFocusPreset(context: Context): Flow<String> {
         return context.dataStore.data.map { preferences ->
-            preferences[KEY_FAR_FOCUS_PRESET] ?: "SMART_FAR"
+            preferences[KEY_FAR_FOCUS_PRESET] ?: "AF_LOCK_FAR"
         }
     }
 

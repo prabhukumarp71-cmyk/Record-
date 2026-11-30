@@ -38,9 +38,11 @@ class ExampleUnitTest {
   fun testFarFocusPresets() {
     val presets = com.example.camera.FarFocusPreset.values()
     assertTrue(presets.isNotEmpty())
-    assertEquals(com.example.camera.FarFocusPreset.SMART_FAR, presets.first())
-    assertTrue(com.example.camera.FarFocusPreset.SMART_FAR.usesSmartGuard)
-    assertEquals(com.example.camera.FarFocusPreset.SMART_FAR, com.example.camera.FarFocusCalibrationHelper.parsePreset("INFINITY"))
+    assertEquals(com.example.camera.FarFocusPreset.AF_LOCK_FAR, presets.first())
+    assertTrue(com.example.camera.FarFocusPreset.AF_LOCK_FAR.usesNativeAfLock)
+    assertFalse(com.example.camera.FarFocusPreset.AF_LOCK_FAR.usesManualSensor)
+    assertEquals(com.example.camera.FarFocusPreset.AF_LOCK_FAR, com.example.camera.FarFocusCalibrationHelper.parsePreset("INFINITY"))
+    assertEquals(com.example.camera.FarFocusPreset.AF_LOCK_FAR, com.example.camera.FarFocusCalibrationHelper.parsePreset("SMART_FAR"))
 
     // Calibrated 10D lens (10cm min focus): cutoff must be <= 5.0D (>= 20cm), strictly rejecting <= 15cm (6.67D)
     val cutoffCalibrated = com.example.camera.FarFocusCalibrationHelper.computeNearCutoffDiopters(10.0f, isCalibrated = true)
