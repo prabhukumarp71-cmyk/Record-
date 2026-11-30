@@ -14,11 +14,11 @@ enum class FarFocusPreset(
     val description: String
 ) {
     SMART_FAR(
-        label = "Smart >15cm Guard",
-        badge = ">15cm SMART",
+        label = "Smart >15cm Lock",
+        badge = ">15cm LOCK",
         focusDiopters = 0.35f,
         usesSmartGuard = true,
-        description = "Razor-sharp AF for >15cm; automatically blocks close objects (<15cm)"
+        description = "Acquires razor-sharp focus >15cm then locks solid (zero hunting or near shifts)"
     ),
     HYPERFOCAL_INF(
         label = "Locked Infinity (∞)",
