@@ -78,6 +78,12 @@ fun RecordingsScreen(
     fun refreshVideos() {
         scope.launch {
             isLoading = true
+            if (com.example.camera.RecordingManager.recordingState.value == com.example.model.RecordingState.IDLE) {
+                DualFormatVideoHelper.recoverAndCleanCachedRecordings(
+                    context.applicationContext,
+                    com.example.camera.RecordingManager.activeTempFileName
+                )
+            }
             videos = MediaStoreHelper.getVideos(context)
             isLoading = false
         }

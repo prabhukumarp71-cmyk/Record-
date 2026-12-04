@@ -23,7 +23,11 @@ object MediaStoreHelper {
             MediaStore.Video.Media.HEIGHT
         )
 
-        val selection = "${MediaStore.Video.Media.RELATIVE_PATH} LIKE ?"
+        val selection = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+            "${MediaStore.Video.Media.RELATIVE_PATH} LIKE ? AND ${MediaStore.Video.Media.IS_PENDING} = 0"
+        } else {
+            "${MediaStore.Video.Media.RELATIVE_PATH} LIKE ?"
+        }
         val selectionArgs = arrayOf("%Movies/BackgroundRecorder%")
         val sortOrder = "${MediaStore.Video.Media.DATE_ADDED} DESC"
 

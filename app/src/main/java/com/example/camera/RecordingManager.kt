@@ -2,6 +2,7 @@ package com.example.camera
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.ContentValues
 import android.content.Context
 import android.content.pm.PackageManager
 import android.hardware.camera2.CameraCaptureSession
@@ -10,7 +11,10 @@ import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
 import android.media.CamcorderProfile
+import android.net.Uri
 import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.util.Log
 import android.util.Range
 import android.util.Size
@@ -31,6 +35,7 @@ import androidx.camera.core.UseCase
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.FallbackStrategy
 import androidx.camera.video.FileOutputOptions
+import androidx.camera.video.MediaStoreOutputOptions
 import androidx.camera.video.Quality
 import androidx.camera.video.QualitySelector
 import androidx.camera.video.Recorder
@@ -40,9 +45,11 @@ import androidx.camera.video.VideoRecordEvent
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
 import com.example.media.DualFormatVideoHelper
+import com.example.media.RecordingStoragePolicy
 import com.example.model.RecordingState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -359,9 +366,26 @@ object RecordingManager {
     private var boundQuality: Quality? = null
     private var boundLensFacing: Int? = null
     private var onFinalizeCallback: ((VideoRecordEvent.Finalize?) -> Unit)? = null
+    private var onSessionCompleteCallback: (() -> Unit)? = null
     private var currentRecordingDisplayName: String = ""
     private var currentRawRecordingFile: File? = null
     private var currentRecordingBaseName: String = ""
+    private var stopWatchdogJob: Job? = null
+
+    private fun notifyRecordingFinished(event: VideoRecordEvent.Finalize?) {
+        val finalizeCb = onFinalizeCallback
+        val sessionCb = onSessionCompleteCallback
+        onFinalizeCallback = null
+        onSessionCompleteCallback = null
+        if (finalizeCb != null) {
+            finalizeCb.invoke(event)
+        } else {
+            sessionCb?.invoke()
+        }
+    }
+
+    val activeTempFileName: String?
+        get() = currentRawRecordingFile?.name
 
     fun parseQuality(name: String): Quality {
         return when (name.uppercase()) {
@@ -1087,7 +1111,11 @@ object RecordingManager {
     }
 
     @SuppressLint("MissingPermission")
-    fun startRecording(context: Context, audioEnabled: Boolean) {
+    fun startRecording(
+        context: Context,
+        audioEnabled: Boolean,
+        onSessionComplete: (() -> Unit)? = null
+    ) {
         if (activeRecording != null || _recordingState.value == RecordingState.RECORDING) {
             Log.w(TAG, "Recording already active, ignoring duplicate start call")
             return
@@ -1097,18 +1125,28 @@ object RecordingManager {
             Log.e(TAG, "VideoCapture is null when starting recording")
             _recordingState.value = RecordingState.ERROR
             Toast.makeText(context, "Camera is still initializing, please try again in a moment", Toast.LENGTH_SHORT).show()
+            onSessionComplete?.invoke()
             return
         }
+        onSessionCompleteCallback = onSessionComplete
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(System.currentTimeMillis())
         val isDual = _dualFormatEnabled.value
         val baseName = "VID_$timestamp"
+        val chosenRatio = _selectedAspectRatio.value
+        val appContext = context.applicationContext
         currentRecordingBaseName = baseName
         currentRecordingDisplayName = if (isDual) "${baseName}_Vertical" else baseName
 
-        val rawRecordingFile = File(context.cacheDir, "camera_raw_${System.currentTimeMillis()}.mp4")
-        currentRawRecordingFile = rawRecordingFile
+        stopWatchdogJob?.cancel()
+        stopWatchdogJob = null
 
-        val fileOutputOptions = FileOutputOptions.Builder(rawRecordingFile).build()
+        val useDirectMediaStore = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+        currentRawRecordingFile = if (useDirectMediaStore) {
+            null
+        } else {
+            val moviesDir = appContext.getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: appContext.cacheDir
+            File(moviesDir, "${baseName}.mp4")
+        }
 
         _recordingState.value = RecordingState.STARTING
         if (_isFarFocusOnly.value) {
@@ -1116,115 +1154,234 @@ object RecordingManager {
         }
 
         try {
-            var pendingRecording = capture.output.prepareRecording(context, fileOutputOptions)
-            val hasAudioPermission = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+            var pendingRecording = if (useDirectMediaStore) {
+                // Stream directly into device public Movies/BackgroundRecorder via MediaStore:
+                // ZERO bytes written to app cache, instant save even on multi-hour 4K recordings!
+                val contentValues = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, baseName)
+                    put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
+                    put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/BackgroundRecorder")
+                }
+                val mediaStoreOutputOptions = MediaStoreOutputOptions.Builder(
+                    appContext.contentResolver,
+                    MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                )
+                    .setContentValues(contentValues)
+                    .build()
+                capture.output.prepareRecording(appContext, mediaStoreOutputOptions)
+            } else {
+                val rawFile = currentRawRecordingFile!!
+                val fileOutputOptions = FileOutputOptions.Builder(rawFile).build()
+                capture.output.prepareRecording(appContext, fileOutputOptions)
+            }
+
+            val hasAudioPermission = ContextCompat.checkSelfPermission(appContext, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
             if (audioEnabled && hasAudioPermission) {
                 pendingRecording = pendingRecording.withAudioEnabled()
             }
 
-            activeRecording = pendingRecording.start(ContextCompat.getMainExecutor(context)) { recordEvent ->
+            activeRecording = pendingRecording.start(ContextCompat.getMainExecutor(appContext)) { recordEvent ->
                 when (recordEvent) {
                     is VideoRecordEvent.Start -> {
-                        Log.i(TAG, "VideoRecordEvent.Start received: RECORDING IS ACTIVE")
+                        Log.i(TAG, "VideoRecordEvent.Start received: RECORDING IS ACTIVE (directMediaStore=$useDirectMediaStore)")
                         _recordingState.value = RecordingState.RECORDING
                         if (_isFarFocusOnly.value) {
                             ensureFarFocusLockedForRecording()
                         }
                     }
-                is VideoRecordEvent.Pause -> {
-                    _recordingState.value = RecordingState.PAUSED
-                }
-                is VideoRecordEvent.Resume -> {
-                    _recordingState.value = RecordingState.RECORDING
-                }
-                is VideoRecordEvent.Status -> {
-                    _recordingDurationMs.value = recordEvent.recordingStats.recordedDurationNanos / 1000000L
-                }
-                is VideoRecordEvent.Finalize -> {
-                    val rawFile = currentRawRecordingFile
-                    val base = currentRecordingBaseName
-                    if (!recordEvent.hasError() && rawFile != null && rawFile.exists() && rawFile.length() > 0L) {
-                        _recordingState.value = RecordingState.STOPPING
-                        _isProcessingDualFormat.value = true
-                        val chosenRatio = _selectedAspectRatio.value
-                        CoroutineScope(Dispatchers.IO).launch {
-                            try {
-                                val result = DualFormatVideoHelper.processAndSaveRecording(
-                                    context = context.applicationContext,
-                                    rawFile = rawFile,
-                                    baseName = base,
-                                    isDual = isDual,
-                                    cropPosition = _cropPosition.value,
-                                    targetQuality = currentQuality,
-                                    aspectRatio = chosenRatio
-                                )
+                    is VideoRecordEvent.Pause -> {
+                        _recordingState.value = RecordingState.PAUSED
+                    }
+                    is VideoRecordEvent.Resume -> {
+                        _recordingState.value = RecordingState.RECORDING
+                    }
+                    is VideoRecordEvent.Status -> {
+                        _recordingDurationMs.value = recordEvent.recordingStats.recordedDurationNanos / 1000000L
+                    }
+                    is VideoRecordEvent.Finalize -> {
+                        // Cancel stop watchdog immediately so post-processing / MediaStore flush is never cut short
+                        stopWatchdogJob?.cancel()
+                        stopWatchdogJob = null
+                        activeRecording = null
 
-                                withContext(Dispatchers.Main) {
+                        val errorCode = recordEvent.error
+                        val isRecoverable = !recordEvent.hasError() || RecordingStoragePolicy.isRecoverableFinalizeError(errorCode)
+                        val savedDirectUri = recordEvent.outputResults.outputUri
+                        val qualityTag = if (currentQuality == Quality.UHD) "4K UHD" else "1080p FHD"
+                        val stopReasonSuffix = if (recordEvent.hasError()) {
+                            when (errorCode) {
+                                VideoRecordEvent.Finalize.ERROR_INSUFFICIENT_STORAGE -> " (stopped: storage low)"
+                                VideoRecordEvent.Finalize.ERROR_FILE_SIZE_LIMIT_REACHED -> " (stopped: max file size)"
+                                VideoRecordEvent.Finalize.ERROR_DURATION_LIMIT_REACHED -> " (stopped: max duration)"
+                                VideoRecordEvent.Finalize.ERROR_SOURCE_INACTIVE -> " (saved before camera pause)"
+                                else -> ""
+                            }
+                        } else ""
+
+                        if (useDirectMediaStore) {
+                            val hasValidSavedUri = savedDirectUri != Uri.EMPTY
+                            if (isRecoverable && hasValidSavedUri) {
+                                val needsPostProcess = chosenRatio != "16:9" || isDual
+                                if (!needsPostProcess) {
+                                    // Video is ALREADY directly finalized in Movies/BackgroundRecorder!
+                                    Log.i(TAG, "Direct MediaStore recording saved cleanly: $savedDirectUri")
                                     _isProcessingDualFormat.value = false
                                     _recordingState.value = RecordingState.IDLE
                                     _recordingDurationMs.value = 0L
-                                    val qualityTag = if (currentQuality == Quality.UHD) "4K UHD" else "1080p FHD"
-                                    val ratioTag = if (chosenRatio != "16:9") " ($chosenRatio)" else ""
-                                    val msg = if (result.companionUri != null) {
-                                        "✅ Saved in $qualityTag$ratioTag High Quality (Vertical & Horizontal)!"
-                                    } else {
-                                        "✅ Saved in $qualityTag$ratioTag High Quality!"
+                                    Toast.makeText(
+                                        appContext,
+                                        "✅ Saved in $qualityTag High Quality$stopReasonSuffix!",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                    notifyRecordingFinished(recordEvent)
+                                } else {
+                                    // Original is ALREADY safe in MediaStore; now crop or generate companion safely
+                                    _recordingState.value = RecordingState.STOPPING
+                                    _isProcessingDualFormat.value = true
+                                    CoroutineScope(Dispatchers.IO).launch {
+                                        try {
+                                            var finalUri = savedDirectUri
+                                            var companionUri: Uri? = null
+                                            if (chosenRatio != "16:9") {
+                                                finalUri = DualFormatVideoHelper.cropSavedMediaStoreVideo(
+                                                    context = appContext,
+                                                    sourceUri = savedDirectUri,
+                                                    baseName = baseName,
+                                                    targetQuality = currentQuality,
+                                                    aspectRatio = chosenRatio
+                                                )
+                                            } else if (isDual) {
+                                                companionUri = DualFormatVideoHelper.generateCompanionFormat(
+                                                    context = appContext,
+                                                    sourceUri = savedDirectUri,
+                                                    originalDisplayName = "${baseName}.mp4",
+                                                    cropPosition = _cropPosition.value
+                                                )
+                                            }
+                                            withContext(Dispatchers.Main) {
+                                                _isProcessingDualFormat.value = false
+                                                _recordingState.value = RecordingState.IDLE
+                                                _recordingDurationMs.value = 0L
+                                                val ratioTag = if (chosenRatio != "16:9" && finalUri != savedDirectUri) " ($chosenRatio)" else ""
+                                                val msg = if (companionUri != null) {
+                                                    "✅ Saved in $qualityTag$ratioTag High Quality (Vertical & Horizontal)$stopReasonSuffix!"
+                                                } else {
+                                                    "✅ Saved in $qualityTag$ratioTag High Quality$stopReasonSuffix!"
+                                                }
+                                                Toast.makeText(appContext, msg, Toast.LENGTH_SHORT).show()
+                                                notifyRecordingFinished(recordEvent)
+                                            }
+                                        } catch (e: Exception) {
+                                            Log.e(TAG, "Post-processing failed; original recording preserved at $savedDirectUri", e)
+                                            withContext(Dispatchers.Main) {
+                                                _isProcessingDualFormat.value = false
+                                                _recordingState.value = RecordingState.IDLE
+                                                _recordingDurationMs.value = 0L
+                                                Toast.makeText(appContext, "✅ Saved original $qualityTag video to device!", Toast.LENGTH_SHORT).show()
+                                                notifyRecordingFinished(recordEvent)
+                                            }
+                                        }
                                     }
-                                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                                    onFinalizeCallback?.invoke(recordEvent)
-                                    onFinalizeCallback = null
                                 }
-                            } catch (e: Exception) {
-                                Log.e(TAG, "Failed video post-processing", e)
-                                withContext(Dispatchers.Main) {
-                                    _isProcessingDualFormat.value = false
-                                    _recordingState.value = RecordingState.IDLE
-                                    _recordingDurationMs.value = 0L
-                                    onFinalizeCallback?.invoke(recordEvent)
-                                    onFinalizeCallback = null
+                            } else {
+                                // Fatal error with no valid recording saved
+                                if (savedDirectUri != Uri.EMPTY) {
+                                    try { appContext.contentResolver.delete(savedDirectUri, null, null) } catch (_: Exception) {}
                                 }
-                            } finally {
-                                if (rawFile.exists()) {
+                                _isProcessingDualFormat.value = false
+                                _recordingState.value = RecordingState.IDLE
+                                _recordingDurationMs.value = 0L
+                                val errorDesc = describeFinalizeError(errorCode)
+                                Log.e(TAG, "Direct video capture failed: code=$errorCode - $errorDesc", recordEvent.cause)
+                                Toast.makeText(appContext, "⚠️ $errorDesc", Toast.LENGTH_LONG).show()
+                                notifyRecordingFinished(recordEvent)
+                            }
+                        } else {
+                            // Legacy Android 7–9 FileOutputOptions path
+                            val rawFile = currentRawRecordingFile
+                            if (isRecoverable && rawFile != null && rawFile.exists() && rawFile.length() > 0L) {
+                                _recordingState.value = RecordingState.STOPPING
+                                _isProcessingDualFormat.value = true
+                                CoroutineScope(Dispatchers.IO).launch {
+                                    try {
+                                        val result = DualFormatVideoHelper.processAndSaveRecording(
+                                            context = appContext,
+                                            rawFile = rawFile,
+                                            baseName = baseName,
+                                            isDual = isDual,
+                                            cropPosition = _cropPosition.value,
+                                            targetQuality = currentQuality,
+                                            aspectRatio = chosenRatio
+                                        )
+                                        withContext(Dispatchers.Main) {
+                                            _isProcessingDualFormat.value = false
+                                            _recordingState.value = RecordingState.IDLE
+                                            _recordingDurationMs.value = 0L
+                                            val ratioTag = if (chosenRatio != "16:9") " ($chosenRatio)" else ""
+                                            val msg = if (result.companionUri != null) {
+                                                "✅ Saved in $qualityTag$ratioTag High Quality (Vertical & Horizontal)$stopReasonSuffix!"
+                                            } else {
+                                                "✅ Saved in $qualityTag$ratioTag High Quality$stopReasonSuffix!"
+                                            }
+                                            Toast.makeText(appContext, msg, Toast.LENGTH_SHORT).show()
+                                            notifyRecordingFinished(recordEvent)
+                                        }
+                                    } catch (e: Exception) {
+                                        Log.e(TAG, "Failed legacy video post-processing", e)
+                                        withContext(Dispatchers.Main) {
+                                            _isProcessingDualFormat.value = false
+                                            _recordingState.value = RecordingState.IDLE
+                                            _recordingDurationMs.value = 0L
+                                            notifyRecordingFinished(recordEvent)
+                                        }
+                                    } finally {
+                                        if (rawFile.exists()) {
+                                            rawFile.delete()
+                                        }
+                                        currentRawRecordingFile = null
+                                    }
+                                }
+                            } else {
+                                _isProcessingDualFormat.value = false
+                                _recordingState.value = RecordingState.IDLE
+                                _recordingDurationMs.value = 0L
+                                if (recordEvent.hasError()) {
+                                    val errorDesc = describeFinalizeError(errorCode)
+                                    Log.e(TAG, "Video capture finalized with code: $errorCode - $errorDesc", recordEvent.cause)
+                                    Toast.makeText(appContext, "⚠️ $errorDesc", Toast.LENGTH_LONG).show()
+                                }
+                                if (rawFile != null && rawFile.exists()) {
                                     rawFile.delete()
                                 }
                                 currentRawRecordingFile = null
+                                notifyRecordingFinished(recordEvent)
                             }
                         }
-                    } else {
-                        _recordingState.value = RecordingState.IDLE
-                        _recordingDurationMs.value = 0L
-                        if (recordEvent.hasError()) {
-                            val errorDesc = when (recordEvent.error) {
-                                VideoRecordEvent.Finalize.ERROR_ENCODING_FAILED -> "Encoder failed for chosen resolution/bitrate"
-                                VideoRecordEvent.Finalize.ERROR_FILE_SIZE_LIMIT_REACHED -> "File size limit reached"
-                                VideoRecordEvent.Finalize.ERROR_INSUFFICIENT_STORAGE -> "Insufficient storage space"
-                                VideoRecordEvent.Finalize.ERROR_INVALID_OUTPUT_OPTIONS -> "Invalid output options"
-                                VideoRecordEvent.Finalize.ERROR_NO_VALID_DATA -> "No video data recorded"
-                                VideoRecordEvent.Finalize.ERROR_RECORDER_ERROR -> "Camera recorder error"
-                                VideoRecordEvent.Finalize.ERROR_RECORDING_GARBAGE_COLLECTED -> "Recorder was disposed"
-                                VideoRecordEvent.Finalize.ERROR_SOURCE_INACTIVE -> "Camera stream inactive"
-                                else -> "Recording error (code: ${recordEvent.error})"
-                            }
-                            Log.e(TAG, "Video capture finalized with code: ${recordEvent.error} - $errorDesc", recordEvent.cause)
-                            Toast.makeText(context, "⚠️ $errorDesc", Toast.LENGTH_LONG).show()
-                        }
-                        if (rawFile != null && rawFile.exists()) {
-                            rawFile.delete()
-                        }
-                        currentRawRecordingFile = null
-                        onFinalizeCallback?.invoke(recordEvent)
-                        onFinalizeCallback = null
                     }
                 }
             }
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to start recording: ${e.message}", e)
+            _recordingState.value = RecordingState.ERROR
+            activeRecording = null
+            Toast.makeText(appContext, "Recording failed: ${e.message}", Toast.LENGTH_SHORT).show()
+            notifyRecordingFinished(null)
         }
-    } catch (e: Exception) {
-        Log.e(TAG, "Failed to start recording: ${e.message}", e)
-        _recordingState.value = RecordingState.ERROR
-        activeRecording = null
-        Toast.makeText(context, "Recording failed: ${e.message}", Toast.LENGTH_SHORT).show()
     }
-}
+
+    private fun describeFinalizeError(errorCode: Int): String {
+        return when (errorCode) {
+            VideoRecordEvent.Finalize.ERROR_ENCODING_FAILED -> "Encoder failed for chosen resolution/bitrate"
+            VideoRecordEvent.Finalize.ERROR_FILE_SIZE_LIMIT_REACHED -> "File size limit reached"
+            VideoRecordEvent.Finalize.ERROR_INSUFFICIENT_STORAGE -> "Insufficient storage space"
+            VideoRecordEvent.Finalize.ERROR_INVALID_OUTPUT_OPTIONS -> "Invalid output options"
+            VideoRecordEvent.Finalize.ERROR_NO_VALID_DATA -> "No video data recorded"
+            VideoRecordEvent.Finalize.ERROR_RECORDER_ERROR -> "Camera recorder error"
+            VideoRecordEvent.Finalize.ERROR_RECORDING_GARBAGE_COLLECTED -> "Recorder was disposed"
+            VideoRecordEvent.Finalize.ERROR_SOURCE_INACTIVE -> "Camera stream inactive"
+            else -> "Recording error (code: $errorCode)"
+        }
+    }
 
     fun setStarting() {
         if (_recordingState.value == RecordingState.IDLE) {
@@ -1233,9 +1390,11 @@ object RecordingManager {
     }
 
     fun resetStateIfError() {
-        if (_recordingState.value == RecordingState.ERROR || 
-            _recordingState.value == RecordingState.STOPPING || 
+        if (_recordingState.value == RecordingState.ERROR ||
+            (_recordingState.value == RecordingState.STOPPING && !_isProcessingDualFormat.value) ||
             _recordingState.value == RecordingState.STARTING) {
+            stopWatchdogJob?.cancel()
+            stopWatchdogJob = null
             _recordingState.value = RecordingState.IDLE
             _isProcessingDualFormat.value = false
             _recordingDurationMs.value = 0L
@@ -1253,28 +1412,27 @@ object RecordingManager {
             } catch (e: Exception) {
                 Log.e(TAG, "Exception while stopping active recording", e)
                 _recordingState.value = RecordingState.IDLE
-                onFinalize?.invoke(null)
-                onFinalizeCallback = null
+                notifyRecordingFinished(null)
             }
             activeRecording = null
 
-            // Safety watchdog timeout so the recording state is never permanently stuck in STOPPING
-            CoroutineScope(Dispatchers.Main).launch {
-                kotlinx.coroutines.delay(4500L)
-                if (_recordingState.value == RecordingState.STOPPING) {
-                    Log.w(TAG, "Safety watchdog: reset from STOPPING to IDLE")
-                    _isProcessingDualFormat.value = false
+            // Generous 20s safety watchdog ONLY for waiting on CameraX Finalize;
+            // cancelled immediately when Finalize arrives and NEVER cuts off active saving/cropping!
+            stopWatchdogJob?.cancel()
+            stopWatchdogJob = CoroutineScope(Dispatchers.Main).launch {
+                kotlinx.coroutines.delay(20_000L)
+                if (_recordingState.value == RecordingState.STOPPING && !_isProcessingDualFormat.value) {
+                    Log.w(TAG, "Safety watchdog: Finalize never arrived after 20s, resetting to IDLE")
                     _recordingState.value = RecordingState.IDLE
                     _recordingDurationMs.value = 0L
-                    onFinalizeCallback?.invoke(null)
-                    onFinalizeCallback = null
+                    notifyRecordingFinished(null)
                 }
             }
         } else {
-            _recordingState.value = RecordingState.IDLE
-            _isProcessingDualFormat.value = false
-            onFinalize?.invoke(null)
-            onFinalizeCallback = null
+            if (!_isProcessingDualFormat.value) {
+                _recordingState.value = RecordingState.IDLE
+                notifyRecordingFinished(null)
+            }
         }
     }
 

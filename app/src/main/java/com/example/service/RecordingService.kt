@@ -38,6 +38,14 @@ class RecordingService : LifecycleService() {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
+        if (RecordingManager.recordingState.value == com.example.model.RecordingState.IDLE) {
+            lifecycleScope.launch {
+                com.example.media.DualFormatVideoHelper.recoverAndCleanCachedRecordings(
+                    applicationContext,
+                    RecordingManager.activeTempFileName
+                )
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -69,7 +77,7 @@ class RecordingService : LifecycleService() {
                     "BackgroundRecorder::WakeLock"
                 )?.apply {
                     setReferenceCounted(false)
-                    acquire(3 * 60 * 60 * 1000L) // 3 hours timeout safety
+                    acquire(6 * 60 * 60 * 1000L) // 6 hours timeout safety for long recordings
                 }
                 Log.d(TAG, "Acquired partial wake lock for background recording")
             }
@@ -178,7 +186,9 @@ class RecordingService : LifecycleService() {
 
                 if (RecordingManager.isCameraReadyFor(quality, lensFacing)) {
                     Log.d(TAG, "Camera already initialized for $qualityStr, starting background recording immediately")
-                    RecordingManager.startRecording(this@RecordingService, audioEnabled)
+                    RecordingManager.startRecording(this@RecordingService, audioEnabled) {
+                        finishServiceAfterSave()
+                    }
                 } else {
                     Log.d(TAG, "Binding camera for quality=$qualityStr, lens=$lensFacingStr with CameraLifecycleOwner...")
                     RecordingManager.bindCamera(
@@ -188,25 +198,34 @@ class RecordingService : LifecycleService() {
                         quality = quality,
                         surfaceProvider = RecordingManager.currentSurfaceProvider
                     ) {
-                        RecordingManager.startRecording(this@RecordingService, audioEnabled)
+                        RecordingManager.startRecording(this@RecordingService, audioEnabled) {
+                            finishServiceAfterSave()
+                        }
                     }
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Failed starting recording in background service", e)
+                finishServiceAfterSave()
             }
         }
     }
 
-    private fun stopRecording() {
+    private fun finishServiceAfterSave() {
+        abandonCameraAudioFocus()
         releaseWakeLock()
+        try {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } catch (_: Exception) {}
+        stopSelf()
+    }
+
+    private fun stopRecording() {
         abandonCameraAudioFocus()
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        manager.notify(NOTIFICATION_ID, createNotification("💾 Saving Video..."))
+        manager.notify(NOTIFICATION_ID, createNotification("💾 Saving Video to Device..."))
+        // Keep WakeLock and Foreground Service alive until MediaStore save / crop completely finishes
         RecordingManager.stopRecording {
-            try {
-                stopForeground(STOP_FOREGROUND_REMOVE)
-            } catch (_: Exception) {}
-            stopSelf()
+            finishServiceAfterSave()
         }
     }
 

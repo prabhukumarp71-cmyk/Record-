@@ -43,6 +43,40 @@ data class ProcessedRecordingResult(
     val companionUri: Uri?
 )
 
+/**
+ * Pure-Kotlin storage & cache cleanup policy (unit-testable on JVM without Android framework).
+ */
+object RecordingStoragePolicy {
+    private val TEMP_CACHE_PREFIXES = listOf(
+        "camera_raw_",
+        "crop_",
+        "companion_",
+        "comp_in_",
+        "comp_out_",
+        "fhd_in_",
+        "fhd_out_"
+    )
+
+    // Matches androidx.camera.video.VideoRecordEvent.Finalize error constants:
+    // ERROR_NONE=0, ERROR_FILE_SIZE_LIMIT_REACHED=2, ERROR_INSUFFICIENT_STORAGE=3,
+    // ERROR_SOURCE_INACTIVE=4, ERROR_DURATION_LIMIT_REACHED=9
+    private val RECOVERABLE_FINALIZE_ERROR_CODES = setOf(0, 2, 3, 4, 9)
+
+    fun isCacheTempVideoFile(fileName: String): Boolean {
+        if (!fileName.endsWith(".mp4", ignoreCase = true)) return false
+        return TEMP_CACHE_PREFIXES.any { fileName.startsWith(it, ignoreCase = true) }
+    }
+
+    fun isRecoverableRawRecordingFile(fileName: String): Boolean {
+        return fileName.startsWith("camera_raw_", ignoreCase = true) &&
+            fileName.endsWith(".mp4", ignoreCase = true)
+    }
+
+    fun isRecoverableFinalizeError(errorCode: Int): Boolean {
+        return errorCode in RECOVERABLE_FINALIZE_ERROR_CODES
+    }
+}
+
 object DualFormatVideoHelper {
     private const val TAG = "DualFormatVideoHelper"
 
@@ -143,9 +177,14 @@ object DualFormatVideoHelper {
 
         return try {
             context.contentResolver.openOutputStream(uri)?.use { outputStream ->
-                file.inputStream().use { inputStream ->
-                    inputStream.copyTo(outputStream)
+                file.inputStream().buffered(64 * 1024).use { inputStream ->
+                    inputStream.copyTo(outputStream, bufferSize = 64 * 1024)
                 }
+                outputStream.flush()
+            } ?: run {
+                Log.e(TAG, "Unable to open MediaStore OutputStream for $uri")
+                try { context.contentResolver.delete(uri, null, null) } catch (_: Exception) {}
+                return null
             }
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -163,6 +202,206 @@ object DualFormatVideoHelper {
             } catch (_: Exception) {}
             null
         }
+    }
+
+    @OptIn(UnstableApi::class)
+    suspend fun transformUriVideo(
+        context: Context,
+        inputUri: Uri,
+        outputFile: File,
+        effectsList: List<Effect>,
+        targetWidth: Int = 1920,
+        targetHeight: Int = 1080
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (outputFile.exists()) {
+            outputFile.delete()
+        }
+
+        val maxDim = maxOf(targetWidth, targetHeight)
+        val targetBitrate = com.example.camera.VideoBitrateConfig.getTargetBitrateForDimension(maxDim)
+
+        try {
+            val success = suspendCancellableCoroutine<Boolean> { continuation ->
+                val mainHandler = Handler(Looper.getMainLooper())
+                mainHandler.post {
+                    try {
+                        val mediaItem = MediaItem.fromUri(inputUri)
+                        val editedMediaItem = EditedMediaItem.Builder(mediaItem)
+                            .setEffects(Effects(emptyList(), effectsList))
+                            .build()
+
+                        val encoderSettings = VideoEncoderSettings.Builder()
+                            .setBitrate(targetBitrate)
+                            .setBitrateMode(android.media.MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
+                            .build()
+
+                        val encoderFactory = DefaultEncoderFactory.Builder(context)
+                            .setRequestedVideoEncoderSettings(encoderSettings)
+                            .setEnableFallback(true)
+                            .build()
+
+                        val transformer = Transformer.Builder(context)
+                            .setEncoderFactory(encoderFactory)
+                            .setVideoMimeType(androidx.media3.common.MimeTypes.VIDEO_H264)
+                            .addListener(object : Transformer.Listener {
+                                override fun onCompleted(composition: Composition, exportResult: ExportResult) {
+                                    Log.d(TAG, "Media3 URI export completed: bytes=${exportResult.fileSizeBytes}, bitrate=$targetBitrate")
+                                    if (continuation.isActive) continuation.resume(true)
+                                }
+
+                                override fun onError(
+                                    composition: Composition,
+                                    exportResult: ExportResult,
+                                    exportException: ExportException
+                                ) {
+                                    Log.e(TAG, "Media3 URI export error", exportException)
+                                    if (continuation.isActive) continuation.resume(false)
+                                }
+                            })
+                            .build()
+
+                        transformer.start(editedMediaItem, outputFile.absolutePath)
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Failed starting Media3 Transformer for URI", e)
+                        if (continuation.isActive) continuation.resume(false)
+                    }
+                }
+            }
+            success && outputFile.exists() && outputFile.length() > 0L
+        } catch (e: Exception) {
+            Log.e(TAG, "Exception during transformUriVideo", e)
+            false
+        }
+    }
+
+    /**
+     * Crops an already-saved MediaStore video (for non-16:9 ratios like 9:16, 4:3, 1:1) without
+     * risking loss of the original recording. Always cleans up temporary cache files.
+     * Returns the final saved Uri (cropped Uri if successful, or original sourceUri as safe fallback).
+     */
+    @OptIn(UnstableApi::class)
+    suspend fun cropSavedMediaStoreVideo(
+        context: Context,
+        sourceUri: Uri,
+        baseName: String,
+        targetQuality: Quality = Quality.FHD,
+        aspectRatio: String
+    ): Uri = withContext(Dispatchers.IO) {
+        if (aspectRatio == "16:9") return@withContext sourceUri
+
+        val (targetW, targetH) = when (aspectRatio) {
+            "9:16" -> when (targetQuality) {
+                Quality.UHD -> Pair(2160, 3840)
+                Quality.HD -> Pair(720, 1280)
+                Quality.SD -> Pair(480, 854)
+                else -> Pair(1080, 1920)
+            }
+            "4:3" -> when (targetQuality) {
+                Quality.UHD -> Pair(2880, 2160)
+                Quality.HD -> Pair(960, 720)
+                Quality.SD -> Pair(640, 480)
+                else -> Pair(1440, 1080)
+            }
+            "1:1" -> when (targetQuality) {
+                Quality.UHD -> Pair(2160, 2160)
+                Quality.HD -> Pair(720, 720)
+                Quality.SD -> Pair(480, 480)
+                else -> Pair(1080, 1080)
+            }
+            else -> return@withContext sourceUri
+        }
+
+        val ratioTag = aspectRatio.replace(":", "x")
+        val formattedDisplayName = "${baseName}_$ratioTag.mp4"
+        val tempCropFile = File(context.cacheDir, "crop_${System.currentTimeMillis()}.mp4")
+
+        try {
+            val effects = listOf<Effect>(
+                Presentation.createForWidthAndHeight(
+                    targetW,
+                    targetH,
+                    Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP
+                )
+            )
+            val success = transformUriVideo(context, sourceUri, tempCropFile, effects, targetW, targetH)
+            if (success && tempCropFile.exists() && tempCropFile.length() > 0L) {
+                val croppedUri = saveFileToMediaStore(context, tempCropFile, formattedDisplayName)
+                if (croppedUri != null) {
+                    // Only remove uncropped source after cropped file is safely written to MediaStore
+                    try {
+                        context.contentResolver.delete(sourceUri, null, null)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Could not delete uncropped source after crop: ${e.message}")
+                    }
+                    Log.d(TAG, "Successfully cropped and saved $aspectRatio video: $croppedUri")
+                    return@withContext croppedUri
+                }
+            }
+            Log.w(TAG, "Aspect ratio crop to $aspectRatio failed; keeping original saved recording: $sourceUri")
+            sourceUri
+        } catch (e: Exception) {
+            Log.e(TAG, "Error cropping saved MediaStore video; keeping original: $sourceUri", e)
+            sourceUri
+        } finally {
+            if (tempCropFile.exists()) {
+                tempCropFile.delete()
+            }
+        }
+    }
+
+    /**
+     * Recovers any stranded playable recordings left in app cache from interrupted sessions,
+     * saves them to device MediaStore (Movies/BackgroundRecorder), and deletes all stale cache video files.
+     * Returns the count of recovered recordings.
+     */
+    suspend fun recoverAndCleanCachedRecordings(
+        context: Context,
+        skipFileName: String? = null
+    ): Int = withContext(Dispatchers.IO) {
+        var recoveredCount = 0
+        val cacheDir = context.cacheDir ?: return@withContext 0
+        val files = cacheDir.listFiles() ?: return@withContext 0
+
+        for (file in files) {
+            if (!file.isFile) continue
+            val name = file.name
+            if (skipFileName != null && name == skipFileName) continue
+            if (!RecordingStoragePolicy.isCacheTempVideoFile(name)) continue
+
+            if (RecordingStoragePolicy.isRecoverableRawRecordingFile(name) && file.length() > 0L) {
+                val isPlayable = try {
+                    val retriever = MediaMetadataRetriever()
+                    try {
+                        retriever.setDataSource(file.absolutePath)
+                        val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                        val hasVideo = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_VIDEO)
+                        durationMs > 0L || hasVideo == "yes"
+                    } finally {
+                        retriever.release()
+                    }
+                } catch (_: Exception) {
+                    false
+                }
+
+                if (isPlayable) {
+                    val ts = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US).format(java.util.Date(file.lastModified()))
+                    val displayName = "VID_${ts}_Recovered.mp4"
+                    val savedUri = saveFileToMediaStore(context, file, displayName)
+                    if (savedUri != null) {
+                        recoveredCount++
+                        Log.i(TAG, "Recovered cached recording ${file.name} -> $savedUri")
+                        file.delete()
+                    }
+                } else {
+                    Log.d(TAG, "Deleting corrupted/incomplete cached raw file: ${file.name}")
+                    file.delete()
+                }
+            } else {
+                Log.d(TAG, "Cleaning stale cached temp video file: ${file.name}")
+                file.delete()
+            }
+        }
+        recoveredCount
     }
 
     @OptIn(UnstableApi::class)
@@ -387,20 +626,10 @@ object DualFormatVideoHelper {
         }
 
         val companionDisplayName = buildCompanionName(originalDisplayName, targetFormat)
-        val tempInput = File(context.cacheDir, "comp_in_${System.currentTimeMillis()}.mp4")
         val tempOutput = File(context.cacheDir, "comp_out_${System.currentTimeMillis()}.mp4")
 
         try {
-            context.contentResolver.openInputStream(sourceUri)?.use { input ->
-                tempInput.outputStream().use { output ->
-                    input.copyTo(output)
-                }
-            } ?: run {
-                Log.e(TAG, "Unable to read source video URI: $sourceUri")
-                return@withContext null
-            }
-
-            val meta = extractFileMeta(tempInput)
+            val meta = extractVideoMeta(context, sourceUri)
             val isTarget4K = meta.effectiveWidth >= 3000 || meta.effectiveHeight >= 3000
             val (targetW, targetH) = if (targetFormat == VideoFormatType.HORIZONTAL) {
                 if (isTarget4K) Pair(3840, 2160) else Pair(1920, 1080)
@@ -420,7 +649,7 @@ object DualFormatVideoHelper {
                 effectsList.add(Presentation.createForWidthAndHeight(targetW, targetH, Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP))
             }
 
-            val transformed = transformVideo(context, tempInput, tempOutput, effectsList, targetW, targetH)
+            val transformed = transformUriVideo(context, sourceUri, tempOutput, effectsList, targetW, targetH)
             if (!transformed || !tempOutput.exists() || tempOutput.length() == 0L) {
                 Log.e(TAG, "Companion transformation failed")
                 return@withContext null
@@ -431,7 +660,6 @@ object DualFormatVideoHelper {
             Log.e(TAG, "Error generating companion format", e)
             null
         } finally {
-            if (tempInput.exists()) tempInput.delete()
             if (tempOutput.exists()) tempOutput.delete()
         }
     }

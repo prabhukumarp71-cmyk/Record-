@@ -59,6 +59,19 @@ class MainActivity : ComponentActivity() {
                     if (notGranted.isNotEmpty()) {
                         permissionLauncher.launch(notGranted.toTypedArray())
                     }
+                    if (com.example.camera.RecordingManager.recordingState.value == com.example.model.RecordingState.IDLE) {
+                        val recovered = com.example.media.DualFormatVideoHelper.recoverAndCleanCachedRecordings(
+                            applicationContext,
+                            com.example.camera.RecordingManager.activeTempFileName
+                        )
+                        if (recovered > 0) {
+                            android.widget.Toast.makeText(
+                                this@MainActivity,
+                                "Recovered $recovered cached recording(s) to Movies/BackgroundRecorder",
+                                android.widget.Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    }
                 }
 
                 Surface(modifier = Modifier.fillMaxSize()) {

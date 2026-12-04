@@ -84,4 +84,25 @@ class ExampleUnitTest {
     )
     assertEquals(0.45f, userLocked, 0.001f)
   }
+
+  @Test
+  fun testRecordingStoragePolicy() {
+    assertTrue(com.example.media.RecordingStoragePolicy.isCacheTempVideoFile("camera_raw_1700000000.mp4"))
+    assertTrue(com.example.media.RecordingStoragePolicy.isCacheTempVideoFile("crop_1700000000.mp4"))
+    assertTrue(com.example.media.RecordingStoragePolicy.isCacheTempVideoFile("companion_1700000000.mp4"))
+    assertFalse(com.example.media.RecordingStoragePolicy.isCacheTempVideoFile("unrelated.txt"))
+
+    assertTrue(com.example.media.RecordingStoragePolicy.isRecoverableRawRecordingFile("camera_raw_1700000000.mp4"))
+    assertFalse(com.example.media.RecordingStoragePolicy.isRecoverableRawRecordingFile("crop_1700000000.mp4"))
+
+    // Long-run recoverable CameraX finalize errors still contain valid saved video data
+    assertTrue(com.example.media.RecordingStoragePolicy.isRecoverableFinalizeError(0)) // ERROR_NONE
+    assertTrue(com.example.media.RecordingStoragePolicy.isRecoverableFinalizeError(2)) // ERROR_FILE_SIZE_LIMIT_REACHED
+    assertTrue(com.example.media.RecordingStoragePolicy.isRecoverableFinalizeError(3)) // ERROR_INSUFFICIENT_STORAGE
+    assertTrue(com.example.media.RecordingStoragePolicy.isRecoverableFinalizeError(4)) // ERROR_SOURCE_INACTIVE
+    assertTrue(com.example.media.RecordingStoragePolicy.isRecoverableFinalizeError(9)) // ERROR_DURATION_LIMIT_REACHED
+    // Fatal errors with no valid recording must NOT be treated as saved
+    assertFalse(com.example.media.RecordingStoragePolicy.isRecoverableFinalizeError(8)) // ERROR_NO_VALID_DATA
+    assertFalse(com.example.media.RecordingStoragePolicy.isRecoverableFinalizeError(6)) // ERROR_ENCODING_FAILED
+  }
 }
